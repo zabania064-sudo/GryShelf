@@ -28,15 +28,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// GryShelf design tokens (APDK S2 guide 2026-12-18): monochrome ramp + one accent.
-// Contrast: textPrimary/bg 18.1, secondary 9.6, tertiary 6.1, accent/bg 10.1 (WCAG computed in guide).
+// GryShelf v0.3 schema (APDK S2 debate): warm ink + lamp amber, analogous warm
+// (MoonReader shelf / KOReader paper lineage; generic dev dark+cyan banned ERR-5).
+// Contrast on bg: text 15.84, text2 10.03, text3 5.96, accent 8.67, onAccent/accent 8.01.
 object T {
-    val bg = Color(0xFF0A0A0B); val s1 = Color(0xFF121214); val s2 = Color(0xFF17171A)
-    val s3 = Color(0xFF1E1E22); val s4 = Color(0xFF26262C)
-    val outline = Color(0xFF2A2A30); val outlineStrong = Color(0xFF3A3A42)
-    val text = Color(0xFFF5F5F4); val text2 = Color(0xFFB4B4B8); val text3 = Color(0xFF8E8E96)
-    val accent = Color(0xFF5EC8D8); val onAccent = Color(0xFF062A30)
-    val accentDim = Color(0x295EC8D8); val danger = Color(0xFFF87171)
+    val bg = Color(0xFF14100C); val s1 = Color(0xFF1D1812); val s2 = Color(0xFF251E16)
+    val s3 = Color(0xFF2E261B); val s4 = Color(0xFF3A3022)
+    val outline = Color(0xFF3A3022); val outlineStrong = Color(0xFF4D402C)
+    val text = Color(0xFFF3EAD8); val text2 = Color(0xFFC9BBA3); val text3 = Color(0xFFA08E74)
+    val accent = Color(0xFFE0A458); val onAccent = Color(0xFF241708)
+    val accentDim = Color(0x2EE0A458); val danger = Color(0xFFF87171)
     val rChip = 8.dp; val rCard = 12.dp; val rHero = 16.dp
 }
 // legacy aliases (Readers.kt) mapped to tokens
@@ -67,11 +68,25 @@ val Panel get() = T.s2; val Line get() = T.outline
     }
 }
 
+fun typeIcon(type: String): GIcon = when (type) {
+    "EPUB" -> GIcon.Book; "XLSX" -> GIcon.Sheet; "PPTX" -> GIcon.Slide
+    "TXT", "MD" -> GIcon.Text; else -> GIcon.Doc
+}
 @Composable fun TypeBadge(type: String) {
-    Box(Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(T.s3),
-        contentAlignment = Alignment.Center) {
-        Txt(type.take(4), 10, T.accent, bold = true)
+    Column(Modifier.size(48.dp, 60.dp).clip(RoundedCornerShape(6.dp)).background(T.s3)
+        .padding(vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween) {
+        Icon(typeIcon(type), T.accent, 22)
+        Txt(type.take(4), 9, T.text2, bold = true)
     }
+}
+@Composable fun IconBtn(kind: GIcon, desc: String, onClick: () -> Unit) {
+    val (src, scale) = pressScale()
+    Box(Modifier.size(48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(999.dp))
+        .clickable(interactionSource = src, indication = null) { onClick() }
+        .semantics { role = Role.Button; contentDescription = desc },
+        contentAlignment = Alignment.Center) { Icon(kind, T.text2, 22) }
 }
 
 @Composable fun EmptyState(title: String, body: String, action: String? = null, onAction: (() -> Unit)? = null) {
@@ -86,7 +101,7 @@ val Panel get() = T.s2; val Line get() = T.outline
     }
 }
 
-enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron }
+enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text }
 @Composable fun Icon(kind: GIcon, color: Color, size: Int = 24) {
     Canvas(Modifier.size(size.dp)) {
         val w = this.size.width; val h = this.size.height
@@ -111,6 +126,11 @@ enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chev
             GIcon.Chevron -> line(9f to 5f, 16f to 12f, 9f to 19f)
             GIcon.Check -> line(4f to 12.5f, 9.5f to 18f, 20f to 6f)
             GIcon.Bookmark -> line(7f to 4f, 17f to 4f, 17f to 20f, 12f to 15.5f, 7f to 20f, close = true)
+            GIcon.Refresh -> { drawArc(color, -40f, 290f, false, p(5f,5f), androidx.compose.ui.geometry.Size(w*14f/24f,h*14f/24f), style=stroke); line(19f to 3f, 19f to 8f, 14f to 8f) }
+            GIcon.Doc -> { line(7f to 3f, 14f to 3f, 18f to 7f, 18f to 21f, 7f to 21f, close=true); line(14f to 3f, 14f to 7f, 18f to 7f); line(10f to 12f, 15f to 12f); line(10f to 16f, 15f to 16f) }
+            GIcon.Sheet -> { line(4f to 4f, 20f to 4f, 20f to 20f, 4f to 20f, close=true); line(4f to 9.3f, 20f to 9.3f); line(4f to 14.6f, 20f to 14.6f); line(9.3f to 4f, 9.3f to 20f); line(14.6f to 4f, 14.6f to 20f) }
+            GIcon.Slide -> { line(3f to 5f, 21f to 5f, 21f to 16f, 3f to 16f, close=true); line(12f to 16f, 12f to 20f); line(7f to 21f, 17f to 21f) }
+            GIcon.Text -> { line(5f to 6f, 19f to 6f); line(5f to 11f, 19f to 11f); line(5f to 16f, 14f to 16f) }
         }
     }
 }

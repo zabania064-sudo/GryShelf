@@ -30,15 +30,25 @@ fun mimeOf(type: String): String = when (type) {
     "MD" -> "text/markdown"; else -> "text/plain"
 }
 
-class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 1) {
+data class Bookmark(val id: Long, val uri: String, val title: String, val label: String,
+    val position: String, val created: Long)
+
+class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE docs(uri TEXT PRIMARY KEY, name TEXT, ext TEXT, type TEXT,
             size INTEGER, mtime INTEGER, treeUri TEXT, title TEXT DEFAULT '', author TEXT DEFAULT '',
             coverPath TEXT DEFAULT '', lastOpened INTEGER DEFAULT 0, progress TEXT DEFAULT '')""")
         db.execSQL("CREATE INDEX idx_docs_type ON docs(type)")
         db.execSQL("CREATE INDEX idx_docs_opened ON docs(lastOpened DESC)")
+        createV2(db)
     }
-    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
+    private fun createV2(db: SQLiteDatabase) {
+        try { db.execSQL("ALTER TABLE docs ADD COLUMN inLibrary INTEGER DEFAULT 0") } catch (t: Throwable) {}
+        db.execSQL("""CREATE TABLE IF NOT EXISTS bookmarks(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            uri TEXT, title TEXT, label TEXT, position TEXT, created INTEGER)""")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_bm_uri ON bookmarks(uri)")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) { if (o < 2) createV2(db) }
 
     fun upsert(d: Doc) {
         val old = get(d.uri)
@@ -56,7 +66,22 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 1) {
     fun get(uri: String): Doc? = query("uri=?", arrayOf(uri), null).firstOrNull()
     fun byType(type: String): List<Doc> = query("type=?", arrayOf(type), "name COLLATE NOCASE ASC")
     fun recent(limit: Int = 30): List<Doc> = query("lastOpened>0", null, "lastOpened DESC LIMIT $limit")
-    fun library(): List<Doc> = query("type='EPUB'", null, "lastOpened DESC, name COLLATE NOCASE ASC")
+    fun library(): List<Doc> = query("type='EPUB' OR inLibrary=1", null, "lastOpened DESC, name COLLATE NOCASE ASC")
+    fun setInLibrary(uri: String) { writableDatabase.execSQL("UPDATE docs SET inLibrary=1 WHERE uri=?", arrayOf(uri)) }
+    fun addBookmark(uri: String, title: String, label: String, position: String): Long {
+        val v = ContentValues().apply { put("uri", uri); put("title", title); put("label", label)
+            put("position", position); put("created", System.currentTimeMillis()) }
+        return writableDatabase.insert("bookmarks", null, v)
+    }
+    fun bookmarks(uri: String? = null): List<Bookmark> {
+        val out = mutableListOf<Bookmark>()
+        val cur = if (uri == null) readableDatabase.query("bookmarks", null, null, null, null, null, "created DESC")
+            else readableDatabase.query("bookmarks", null, "uri=?", arrayOf(uri), null, null, "created DESC")
+        cur.use { c -> while (c.moveToNext()) out.add(Bookmark(c.getLong(0), c.getString(1) ?: "",
+            c.getString(2) ?: "", c.getString(3) ?: "", c.getString(4) ?: "", c.getLong(5))) }
+        return out
+    }
+    fun deleteBookmark(id: Long) { writableDatabase.delete("bookmarks", "id=?", arrayOf(id.toString())) }
     fun counts(): Map<String, Int> {
         val m = mutableMapOf<String, Int>()
         readableDatabase.rawQuery("SELECT type, COUNT(*) FROM docs GROUP BY type", null).use { c ->
@@ -74,7 +99,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 1) {
         writableDatabase.execSQL("UPDATE docs SET title=?, author=?, coverPath=? WHERE uri=?",
             arrayOf(title, author, coverPath, uri))
     }
-    fun pruneTree(treeUri: String, seen: Set<String>) {
+    fun pruneTree(treeUri: String, seen: Set<String>) { // treeUri='allfiles' prunes whole-storage scan set
         val existing = query("treeUri=?", arrayOf(treeUri), null).map { it.uri }
         val gone = existing.filter { it !in seen }
         writableDatabase.beginTransaction()

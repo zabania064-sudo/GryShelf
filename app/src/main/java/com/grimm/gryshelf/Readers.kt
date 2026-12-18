@@ -53,6 +53,8 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
     val ctx = LocalContext.current
     var file by remember { mutableStateOf<File?>(null) }
     var error by remember { mutableStateOf("") }
+    var position by remember { mutableStateOf(doc.progress) }
+    var markMsg by remember { mutableStateOf("") }
     LaunchedEffect(doc.uri) {
         file = withContext(Dispatchers.IO) { copyToCache(ctx, doc.uri, doc.ext.ifBlank { "bin" }) }
         if (file == null) error = "Could not open this file. The folder grant may have moved. See Diagnostics."
@@ -68,6 +70,16 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
                     "XLSX" -> "  ·  cached values"
                     else -> ""
                 }, 11, Dim)
+            }
+            IconBtn(GIcon.Bookmark, "Bookmark this spot") {
+                val label = when (doc.type) {
+                    "EPUB" -> "Chapter ${(position.substringBefore("/").toIntOrNull() ?: 0) + 1}"
+                    "PDF" -> "Page ${(position.substringBefore("/").toIntOrNull() ?: 0) + 1}"
+                    else -> "Bookmark"
+                }
+                db.addBookmark(doc.uri, doc.displayTitle, label, position)
+                markMsg = "Bookmarked $label"
+                Toast.makeText(ctx, markMsg, Toast.LENGTH_SHORT).show()
             }
             Btn("Open in...") {
                 try {
@@ -87,20 +99,20 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             error.isNotBlank() -> Txt(error, 14, Dim)
             file == null -> Txt("Opening...", 14, Dim)
             else -> when (doc.type) {
-                "PDF" -> PdfReader(db, doc, file!!)
-                "EPUB" -> EpubReader(db, doc, file!!)
+                "PDF" -> PdfReader(db, doc, file!!) { position = it }
+                "EPUB" -> EpubReader(db, doc, file!!) { position = it }
                 "DOCX" -> DocxReader(file!!)
                 "XLSX" -> XlsxReader(file!!)
                 "PPTX" -> PptxReader(file!!)
-                else -> TextReader(db, doc, file!!)
+                else -> TextReader(db, doc, file!!) { position = it }
             }
         }
     }
 }
 
 @Composable
-fun PdfReader(db: Db, doc: Doc, file: File) {
-    var page by remember { mutableStateOf(doc.progress.toIntOrNull() ?: 0) }
+fun PdfReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) {
+    var page by remember { mutableStateOf(doc.progress.substringBefore("/").toIntOrNull() ?: 0) }
     var count by remember { mutableStateOf(0) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var zoom by remember { mutableStateOf(1f) }
@@ -123,7 +135,8 @@ fun PdfReader(db: Db, doc: Doc, file: File) {
             } catch (t: Throwable) { ErrLog.add("pdf", t); error = "${t.javaClass.simpleName}: ${t.message}"; null }
         }
         bitmap = result
-        db.setProgress(doc.uri, page.toString())
+        val prog = if (count > 0) "$page/$count" else page.toString()
+        db.setProgress(doc.uri, prog); onPosition(prog)
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -145,7 +158,7 @@ fun PdfReader(db: Db, doc: Doc, file: File) {
 }
 
 @Composable
-fun EpubReader(db: Db, doc: Doc, file: File) {
+fun EpubReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) {
     val ctx = LocalContext.current
     var spine by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var chapter by remember { mutableStateOf(doc.progress.substringBefore("/").toIntOrNull() ?: 0) }
@@ -192,7 +205,7 @@ fun EpubReader(db: Db, doc: Doc, file: File) {
             }
             body
         }
-        db.setProgress(doc.uri, "$chapter/${spine.size}")
+        db.setProgress(doc.uri, "$chapter/${spine.size}"); onPosition("$chapter/${spine.size}")
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -217,7 +230,7 @@ fun EpubReader(db: Db, doc: Doc, file: File) {
             }
             Spacer(Modifier.height(8.dp))
         }
-        val (bg, fg) = when (theme) { 0 -> "#0A0A0B" to "#E8E6E1"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
+        val (bg, fg) = when (theme) { 0 -> "#14100C" to "#F3EAD8"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
         val wrapped = remember(html, fontSize, theme) {
             """<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>body{background:$bg;color:$fg;font-family:serif;font-size:${fontSize}px;line-height:1.67;padding:20px;margin:0}
@@ -408,7 +421,7 @@ fun PptxReader(file: File) {
 }
 
 @Composable
-fun TextReader(db: Db, doc: Doc, file: File) {
+fun TextReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) {
     val ctx = LocalContext.current
     var text by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf(false) }
@@ -423,7 +436,7 @@ fun TextReader(db: Db, doc: Doc, file: File) {
                 else file.readText(Charsets.UTF_8)
             } catch (t: Throwable) { ErrLog.add("text-read", t); "Could not read: ${t.message}" }
         }
-        loaded = true
+        loaded = true; onPosition(doc.progress.ifBlank { "0" })
     }
     Column(Modifier.fillMaxSize()) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
