@@ -1,0 +1,463 @@
+package com.grimm.gryshelf
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.File
+
+@Composable
+fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    var file by remember { mutableStateOf<File?>(null) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(doc.uri) {
+        file = withContext(Dispatchers.IO) { copyToCache(ctx, doc.uri, doc.ext.ifBlank { "bin" }) }
+        if (file == null) error = "Could not open this file. The folder grant may have moved. See Diagnostics."
+    }
+    Column(Modifier.fillMaxSize().background(Ink).padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Btn("< Back") { onBack() }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Txt(doc.displayTitle, 17, Paper, bold = true)
+                Txt(doc.type + when (doc.type) {
+                    "DOCX", "PPTX" -> "  ·  structured preview"
+                    "XLSX" -> "  ·  cached values"
+                    else -> ""
+                }, 11, Dim)
+            }
+            Btn("Open in...") {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(Uri.parse(doc.uri), mimeOf(doc.type))
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    ctx.startActivity(Intent.createChooser(intent, "Open with"))
+                } catch (t: Throwable) {
+                    ErrLog.add("open-external", t)
+                    Toast.makeText(ctx, "No other app can open this", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        when {
+            error.isNotBlank() -> Txt(error, 14, Dim)
+            file == null -> Txt("Opening...", 14, Dim)
+            else -> when (doc.type) {
+                "PDF" -> PdfReader(db, doc, file!!)
+                "EPUB" -> EpubReader(db, doc, file!!)
+                "DOCX" -> DocxReader(file!!)
+                "XLSX" -> XlsxReader(file!!)
+                "PPTX" -> PptxReader(file!!)
+                else -> TextReader(db, doc, file!!)
+            }
+        }
+    }
+}
+
+@Composable
+fun PdfReader(db: Db, doc: Doc, file: File) {
+    var page by remember { mutableStateOf(doc.progress.toIntOrNull() ?: 0) }
+    var count by remember { mutableStateOf(0) }
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var zoom by remember { mutableStateOf(1f) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(file, page, zoom) {
+        val result = withContext(Dispatchers.IO) {
+            try {
+                val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val renderer = PdfRenderer(fd)
+                count = renderer.pageCount
+                val p = page.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0))
+                val pg = renderer.openPage(p)
+                val w = (1080 * zoom).toInt().coerceAtMost(2160)
+                val h = (w.toFloat() * pg.height / pg.width).toInt().coerceAtMost(3200)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(android.graphics.Color.WHITE)
+                pg.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                pg.close(); renderer.close(); fd.close()
+                bmp
+            } catch (t: Throwable) { ErrLog.add("pdf", t); error = "${t.javaClass.simpleName}: ${t.message}"; null }
+        }
+        bitmap = result
+        db.setProgress(doc.uri, page.toString())
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Btn("<") { if (page > 0) page-- }
+            Txt("Page ${page + 1} / $count", 13, Dim)
+            Btn(">") { if (page < count - 1) page++ }
+            Spacer(Modifier.weight(1f))
+            Btn("-") { zoom = (zoom - 0.25f).coerceAtLeast(0.5f) }
+            Btn("+") { zoom = (zoom + 0.25f).coerceAtMost(2f) }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (error.isNotBlank()) Txt(error, 14, Dim)
+        bitmap?.let { bmp ->
+            Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())) {
+                Image(bmp.asImageBitmap(), "page ${page + 1}",
+                    Modifier.width((360 * zoom).dp), contentScale = ContentScale.FillWidth)
+            }
+        }
+    }
+}
+
+@Composable
+fun EpubReader(db: Db, doc: Doc, file: File) {
+    val ctx = LocalContext.current
+    var spine by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    var chapter by remember { mutableStateOf(doc.progress.substringBefore("/").toIntOrNull() ?: 0) }
+    var html by remember { mutableStateOf("") }
+    var fontSize by remember { mutableStateOf(18) }
+    var theme by remember { mutableStateOf(0) } // 0 dark, 1 light, 2 sepia
+    var showToc by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(file) {
+        withContext(Dispatchers.IO) {
+            try {
+                val meta = JSONObject(Native.nativeEpubMeta(file.absolutePath))
+                if (meta.has("error")) error = meta.optString("error")
+                else {
+                    val arr = meta.optJSONArray("spine")
+                    val list = mutableListOf<Pair<String, String>>()
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        list.add(o.optString("href") to o.optString("title"))
+                    }
+                    spine = list
+                    if (chapter >= list.size) chapter = 0
+                }
+            } catch (t: Throwable) { ErrLog.add("epub-open", t); error = "${t.javaClass.simpleName}: ${t.message}" }
+        }
+    }
+    LaunchedEffect(file, chapter, spine) {
+        if (spine.isEmpty()) return@LaunchedEffect
+        val href = spine[chapter.coerceIn(0, spine.size - 1)].first
+        html = withContext(Dispatchers.IO) {
+            var body = Native.nativeEpubChapter(file.absolutePath, href)
+            // extract + rewrite images
+            val imgDir = File(ctx.cacheDir, "epub-${hash(doc.uri)}").apply { mkdirs() }
+            val regex = Regex("""(src\s*=\s*["'])([^"']+)(["'])""")
+            body = regex.replace(body) { m ->
+                val src = m.groupValues[2]
+                if (src.startsWith("http") || src.startsWith("data:")) m.value
+                else {
+                    val entry = resolveEntry(href.substringBeforeLast('/', ""), src)
+                    val out = File(imgDir, hash(entry) + "." + entry.substringAfterLast('.', "img"))
+                    if (!out.exists()) Native.nativeExtractEntry(file.absolutePath, entry, out.absolutePath)
+                    m.groupValues[1] + "file://" + out.absolutePath + m.groupValues[3]
+                }
+            }
+            body
+        }
+        db.setProgress(doc.uri, "$chapter/${spine.size}")
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Btn("<") { if (chapter > 0) chapter-- }
+            Txt("${chapter + 1} / ${spine.size}", 13, Dim)
+            Btn(">") { if (chapter < spine.size - 1) chapter++ }
+            Btn("Chapters") { showToc = !showToc }
+            Spacer(Modifier.weight(1f))
+            Btn("A-") { fontSize = (fontSize - 1).coerceAtLeast(13) }
+            Btn("A+") { fontSize = (fontSize + 1).coerceAtMost(28) }
+            Btn(when (theme) { 0 -> "Dark"; 1 -> "Light"; else -> "Sepia" }) { theme = (theme + 1) % 3 }
+        }
+        if (error.isNotBlank()) { Spacer(Modifier.height(8.dp)); Txt(error, 14, Dim) }
+        if (showToc) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp).border(1.dp, Line).padding(8.dp)) {
+                items(spine.size) { i ->
+                    Txt("${i + 1}. ${spine[i].second}", 14, if (i == chapter) Paper else Dim,
+                        bold = i == chapter,
+                        modifier = Modifier.fillMaxWidth().clickable { chapter = i; showToc = false }.padding(vertical = 6.dp))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        val (bg, fg) = when (theme) { 0 -> "#000000" to "#f2f2f2"; 1 -> "#ffffff" to "#111111"; else -> "#f4ecd8" to "#3b2f1e" }
+        val wrapped = remember(html, fontSize, theme) {
+            """<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>body{background:$bg;color:$fg;font-family:serif;font-size:${fontSize}px;line-height:1.65;padding:16px;margin:0}
+            img{max-width:100%;height:auto} a{color:$fg} h1,h2,h3{line-height:1.3}</style></head><body>$html</body></html>"""
+        }
+        AndroidView(factory = { c ->
+            WebView(c).apply {
+                settings.javaScriptEnabled = false
+                settings.allowFileAccess = true
+                settings.allowContentAccess = false
+                settings.blockNetworkLoads = true
+                settings.domStorageEnabled = false
+                webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
+                        val scheme = req.url.scheme ?: ""
+                        return if (scheme == "http" || scheme == "https")
+                            WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                        else null
+                    }
+                    override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean = true
+                }
+            }
+        }, update = { wv ->
+            if (wv.tag != wrapped) { wv.tag = wrapped; wv.loadDataWithBaseURL("file:///android_asset/", wrapped, "text/html", "utf-8", null) }
+        },
+            modifier = Modifier.fillMaxSize())
+    }
+}
+fun resolveEntry(baseDir: String, href: String): String {
+    val clean = href.substringBefore('#').substringBefore('?')
+    val parts = mutableListOf<String>()
+    if (baseDir.isNotBlank()) parts.addAll(baseDir.split('/'))
+    for (p in clean.split('/')) when (p) { "", "." -> {}; ".." -> if (parts.isNotEmpty()) parts.removeAt(parts.size - 1); else -> parts.add(p) }
+    return parts.joinToString("/")
+}
+
+@Composable
+fun DocxReader(file: File) {
+    var blocks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(file) {
+        withContext(Dispatchers.IO) {
+            try {
+                val r = JSONObject(Native.nativeDocx(file.absolutePath))
+                if (r.has("error")) error = r.optString("error")
+                else {
+                    val arr = r.optJSONArray("blocks"); val list = mutableListOf<JSONObject>()
+                    if (arr != null) for (i in 0 until arr.length()) list.add(arr.getJSONObject(i))
+                    blocks = list
+                }
+            } catch (t: Throwable) { ErrLog.add("docx", t); error = "${t.javaClass.simpleName}: ${t.message}" }
+        }
+    }
+    if (error.isNotBlank()) { Txt(error, 14, Dim); return }
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(blocks.size) { i ->
+            val b = blocks[i]
+            when (b.optString("kind")) {
+                "table" -> {
+                    val rows = b.optJSONArray("rows")
+                    Column(Modifier.border(1.dp, Line)) {
+                        if (rows != null) for (r in 0 until rows.length()) {
+                            val cells = rows.getJSONArray(r)
+                            Row(Modifier.fillMaxWidth()) {
+                                for (c in 0 until cells.length()) {
+                                    Box(Modifier.weight(1f).border(1.dp, Line).padding(6.dp)) {
+                                        Txt(cells.optString(c), 13, Paper)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    val kind = b.optString("kind")
+                    val base = when (kind) { "h1" -> 24; "h2" -> 20; "h3" -> 17; else -> 15 }
+                    val runs = b.optJSONArray("runs")
+                    val text = buildAnnotatedString {
+                        if (kind == "li") append("•  ")
+                        if (runs != null) for (r in 0 until runs.length()) {
+                            val run = runs.getJSONObject(r)
+                            withStyle(SpanStyle(
+                                fontWeight = if (run.optBoolean("b") || kind.startsWith("h")) FontWeight.Bold else FontWeight.Normal,
+                                fontStyle = if (run.optBoolean("i")) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = if (run.optBoolean("u")) TextDecoration.Underline else TextDecoration.None,
+                                fontSize = base.sp, color = Paper)) { append(run.optString("text")) }
+                        }
+                    }
+                    BasicText(text, style = TextStyle(color = Paper, fontSize = base.sp, lineHeight = (base * 1.45).sp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun XlsxReader(file: File) {
+    var sheets by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var sheetIdx by remember { mutableStateOf(0) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(file) {
+        withContext(Dispatchers.IO) {
+            try {
+                val r = JSONObject(Native.nativeXlsx(file.absolutePath))
+                if (r.has("error")) error = r.optString("error")
+                else {
+                    val arr = r.optJSONArray("sheets"); val list = mutableListOf<JSONObject>()
+                    if (arr != null) for (i in 0 until arr.length()) list.add(arr.getJSONObject(i))
+                    sheets = list
+                }
+            } catch (t: Throwable) { ErrLog.add("xlsx", t); error = "${t.javaClass.simpleName}: ${t.message}" }
+        }
+    }
+    if (error.isNotBlank()) { Txt(error, 14, Dim); return }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            sheets.forEachIndexed { i, s -> Btn(s.optString("name"), fill = i == sheetIdx) { sheetIdx = i } }
+        }
+        Spacer(Modifier.height(8.dp))
+        val rows = sheets.getOrNull(sheetIdx)?.optJSONArray("rows")
+        if (rows == null || rows.length() == 0) Txt("Empty sheet.", 14, Dim)
+        else Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) { LazyColumn(Modifier.width(1400.dp).fillMaxHeight()) {
+            items(rows.length()) { r ->
+                val cells = rows.getJSONArray(r)
+                Row {
+                    Box(Modifier.width(44.dp).border(1.dp, Line).padding(6.dp)) { Txt("${r + 1}", 11, Dim) }
+                    for (c in 0 until cells.length()) {
+                        Box(Modifier.width(130.dp).border(1.dp, Line).padding(6.dp)) {
+                            Txt(cells.optString(c), 13, Paper)
+                        }
+                    }
+                }
+            }
+        } }
+    }
+}
+
+@Composable
+fun PptxReader(file: File) {
+    val ctx = LocalContext.current
+    var slides by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var idx by remember { mutableStateOf(0) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(file) {
+        withContext(Dispatchers.IO) {
+            try {
+                val r = JSONObject(Native.nativePptx(file.absolutePath))
+                if (r.has("error")) error = r.optString("error")
+                else {
+                    val arr = r.optJSONArray("slides"); val list = mutableListOf<JSONObject>()
+                    if (arr != null) for (i in 0 until arr.length()) list.add(arr.getJSONObject(i))
+                    slides = list
+                }
+            } catch (t: Throwable) { ErrLog.add("pptx", t); error = "${t.javaClass.simpleName}: ${t.message}" }
+        }
+    }
+    if (error.isNotBlank()) { Txt(error, 14, Dim); return }
+    Column(Modifier.fillMaxSize()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Btn("<") { if (idx > 0) idx-- }
+            Txt("Slide ${idx + 1} / ${slides.size}", 13, Dim)
+            Btn(">") { if (idx < slides.size - 1) idx++ }
+        }
+        Spacer(Modifier.height(10.dp))
+        val slide = slides.getOrNull(idx)
+        Column(Modifier.fillMaxSize().border(1.dp, Paper).background(Color(0xFF0A0A0A)).padding(18.dp)
+            .verticalScroll(rememberScrollState())) {
+            val texts = slide?.optJSONArray("texts")
+            if (texts != null) for (i in 0 until texts.length()) {
+                Txt(texts.optString(i), if (i == 0) 24 else 16, Paper, bold = i == 0)
+                Spacer(Modifier.height(10.dp))
+            }
+            val images = slide?.optJSONArray("images")
+            if (images != null) for (i in 0 until images.length()) {
+                val entry = images.optString(i)
+                val bmp = remember(file, entry) {
+                    val out = File(ctx.cacheDir, "pptx-${hash(file.absolutePath + entry)}.img")
+                    if (!out.exists()) Native.nativeExtractEntry(file.absolutePath, entry, out.absolutePath)
+                    decodeSampled(out.absolutePath, 900)
+                }
+                bmp?.let {
+                    Image(it.asImageBitmap(), "slide image", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TextReader(db: Db, doc: Doc, file: File) {
+    val ctx = LocalContext.current
+    var text by remember { mutableStateOf("") }
+    var editing by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
+    var msg by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(file) {
+        text = withContext(Dispatchers.IO) {
+            try {
+                if (file.length() > 5 * 1024 * 1024) "[File over 5MB, showing first part]\n" +
+                    file.inputStream().use { val b = ByteArray(5 * 1024 * 1024); val n = it.read(b); String(b, 0, maxOf(n,0), Charsets.UTF_8) }
+                else file.readText(Charsets.UTF_8)
+            } catch (t: Throwable) { ErrLog.add("text-read", t); "Could not read: ${t.message}" }
+        }
+        loaded = true
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!editing) Btn("Edit", fill = true) { editing = true }
+            else {
+                Btn("Save", fill = true) {
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            try {
+                                val uri = Uri.parse(doc.uri)
+                                if (uri.scheme == "file") File(uri.path!!).writeText(text, Charsets.UTF_8)
+                                else ctx.contentResolver.openOutputStream(uri, "wt")?.use {
+                                    it.write(text.toByteArray(Charsets.UTF_8))
+                                } ?: throw IllegalStateException("no output stream (folder grant is read-only?)")
+                                true
+                            } catch (t: Throwable) { ErrLog.add("text-save", t); msg = "Save failed: ${t.javaClass.simpleName}: ${t.message}"; false }
+                        }
+                        if (ok) { editing = false; msg = "Saved."; Toast.makeText(ctx, "Saved", Toast.LENGTH_SHORT).show() }
+                    }
+                }
+                Btn("Cancel") { editing = false }
+            }
+            if (msg.isNotBlank()) Txt(msg, 12, Dim)
+        }
+        Spacer(Modifier.height(10.dp))
+        if (!loaded) Txt("Loading...", 14, Dim)
+        else if (editing) {
+            Box(Modifier.fillMaxSize().border(1.dp, Line).background(Panel).padding(12.dp)
+                .verticalScroll(rememberScrollState())) {
+                BasicTextField(text, { text = it }, Modifier.fillMaxWidth(),
+                    textStyle = TextStyle(color = Paper, fontSize = 15.sp, lineHeight = 22.sp))
+            }
+        } else {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                Txt(text, 15, Paper)
+            }
+        }
+    }
+}

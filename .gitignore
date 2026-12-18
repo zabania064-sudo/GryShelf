@@ -1,0 +1,6 @@
+work/
+tmp/
+libs/
+*.apk
+build-*.log
+rust-core/target/

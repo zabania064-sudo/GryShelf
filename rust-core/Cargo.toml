@@ -1,0 +1,19 @@
+[package]
+name = "gryshelf-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "gryshelf_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+jni = "0.21"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
