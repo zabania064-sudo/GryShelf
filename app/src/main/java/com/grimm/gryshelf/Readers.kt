@@ -54,37 +54,55 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
     var file by remember { mutableStateOf<File?>(null) }
     var error by remember { mutableStateOf("") }
     var position by remember { mutableStateOf(doc.progress) }
-    var markMsg by remember { mutableStateOf("") }
+    var showMarks by remember { mutableStateOf(false) }
+    var marks by remember { mutableStateOf(db.bookmarks(doc.uri)) }
+    var jumpTo by remember { mutableStateOf<Int?>(null) }
+    var jumpKey by remember { mutableStateOf(0) }
+    DisposableEffect(Unit) {
+        val act = ctx as? android.app.Activity
+        act?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { act?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
     LaunchedEffect(doc.uri) {
         file = withContext(Dispatchers.IO) { copyToCache(ctx, doc.uri, doc.ext.ifBlank { "bin" }) }
-        if (file == null) error = "Could not open this file. The folder grant may have moved. See Diagnostics."
+        if (file == null) error = "Could not open this file. It may have moved; rescan from Home."
+        else if (doc.type in setOf("DOCX","XLSX","PPTX","EPUB")) {
+            val bad = withContext(Dispatchers.IO) { zipPreflight(file!!) }
+            if (bad != null) error = bad
+        }
     }
-    Column(Modifier.fillMaxSize().background(T.bg).padding(horizontal = 20.dp, vertical = 16.dp)) {
+    Column(Modifier.fillMaxSize().background(T.bg).padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Btn("Back") { onBack() }
-            Spacer(Modifier.width(10.dp))
+            IconBtn(GIcon.Back, "Back") { onBack() }
+            Icon(typeIcon(doc.type), T.icon, 20); Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
-                Txt(doc.displayTitle, 17, Paper, bold = true)
-                Txt(doc.type + when (doc.type) {
-                    "DOCX", "PPTX" -> "  ·  structured preview"
-                    "XLSX" -> "  ·  cached values"
-                    else -> ""
-                }, 11, Dim)
+                Txt(doc.displayTitle, 14, Paper, bold = true, maxLines = 1)
+                Txt(doc.type, 10, Dim)
             }
-            IconBtn(GIcon.Bookmark, "Bookmark this spot") {
+            IconBtn(GIcon.List, "Marks") { marks = db.bookmarks(doc.uri); showMarks = !showMarks }
+            Spacer(Modifier.width(8.dp))
+            IconBtn(GIcon.Bookmark, "Mark",
+                tint = if (marks.any { it.position == position && position.isNotBlank() }) T.accent else T.text2) {
+                val cur = position.substringBefore("/").toIntOrNull() ?: 0
                 val label = when (doc.type) {
-                    "EPUB" -> "Chapter ${(position.substringBefore("/").toIntOrNull() ?: 0) + 1}"
-                    "PDF" -> "Page ${(position.substringBefore("/").toIntOrNull() ?: 0) + 1}"
-                    else -> "Bookmark"
+                    "EPUB" -> "Chapter ${cur + 1}"; "PPTX" -> "Slide ${cur + 1}"
+                    "XLSX" -> "Sheet ${cur + 1}"; else -> "Page ${cur + 1}"
                 }
-                db.addBookmark(doc.uri, doc.displayTitle, label, position)
-                markMsg = "Bookmarked $label"
-                Toast.makeText(ctx, markMsg, Toast.LENGTH_SHORT).show()
+                if (marks.any { it.position == position }) {
+                    Toast.makeText(ctx, "Already bookmarked $label", Toast.LENGTH_SHORT).show()
+                } else {
+                    db.addBookmark(doc.uri, doc.displayTitle, label, position)
+                    marks = db.bookmarks(doc.uri)
+                    Toast.makeText(ctx, "Bookmarked $label", Toast.LENGTH_SHORT).show()
+                }
             }
-            Btn("Open in...") {
+            Spacer(Modifier.width(8.dp))
+            IconBtn(GIcon.Share, "Open in") {
                 try {
+                    val parsed = Uri.parse(doc.uri)
+                    val shareUri = if (parsed.scheme == "file") androidx.core.content.FileProvider.getUriForFile(ctx, "com.grimm.gryshelf.files", File(parsed.path!!)) else parsed
                     val intent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(Uri.parse(doc.uri), mimeOf(doc.type))
+                        setDataAndType(shareUri, mimeOf(doc.type))
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     ctx.startActivity(Intent.createChooser(intent, "Open with"))
@@ -94,18 +112,46 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
+        if (showMarks) {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s1).padding(10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(GIcon.Bookmark, T.accent, 18); Spacer(Modifier.width(8.dp))
+                    Txt("Bookmarks", 13, Paper, bold = true)
+                    Spacer(Modifier.weight(1f))
+                    IconBtn(GIcon.Close, "Close bookmarks") { showMarks = false }
+                }
+                if (marks.isEmpty()) Txt("None yet. Tap the bookmark icon while reading; it stays even if progress resets.", 12, Dim)
+                marks.forEach { b ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .clickable {
+                            val idx = b.position.substringBefore("/").toIntOrNull() ?: 0
+                            jumpTo = idx; jumpKey++
+                            db.setProgress(doc.uri, b.position); position = b.position
+                            showMarks = false
+                            Toast.makeText(ctx, "Jumped to ${b.label}", Toast.LENGTH_SHORT).show()
+                        }.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(GIcon.Bookmark, T.accent, 18); Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Txt(b.label.ifBlank { "Bookmark" }, 13, Paper, bold = true, maxLines = 1)
+                            Txt(timeAgo(b.created), 11, Dim)
+                        }
+                        IconBtn(GIcon.Close, "Delete bookmark") {
+                            db.deleteBookmark(b.id); marks = db.bookmarks(doc.uri)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
         when {
             error.isNotBlank() -> Txt(error, 14, Dim)
             file == null -> Txt("Opening...", 14, Dim)
-            else -> when (doc.type) {
-                "PDF" -> PdfReader(db, doc, file!!) { position = it }
-                "EPUB" -> EpubReader(db, doc, file!!) { position = it }
-                "DOCX" -> DocxReader(file!!)
-                "XLSX" -> XlsxReader(file!!)
-                "PPTX" -> PptxReader(file!!)
+            else -> key(jumpKey, doc.type) { when (doc.type) {
+                "PDF", "DOCX", "XLSX", "PPTX" ->
+                    WebDocReader(db, doc.copy(progress = position), file!!, jumpTo) { position = it }
+                "EPUB" -> EpubReader(db, doc.copy(progress = position), file!!) { position = it }
                 else -> TextReader(db, doc, file!!) { position = it }
-            }
+            } }
         }
     }
 }
@@ -230,32 +276,34 @@ fun EpubReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) 
             }
             Spacer(Modifier.height(8.dp))
         }
-        val (bg, fg) = when (theme) { 0 -> "#14100C" to "#F3EAD8"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
+        val (bg, fg) = when (theme) { 0 -> "#101216" to "#F4EFE6"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
         val wrapped = remember(html, fontSize, theme) {
-            """<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+            """<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; style-src 'unsafe-inline'"><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>body{background:$bg;color:$fg;font-family:serif;font-size:${fontSize}px;line-height:1.67;padding:20px;margin:0}
             img{max-width:100%;height:auto} a{color:$fg} h1,h2,h3{line-height:1.3}</style></head><body>$html</body></html>"""
         }
         AndroidView(factory = { c ->
             WebView(c).apply {
                 settings.javaScriptEnabled = false
-                settings.allowFileAccess = true
+                settings.allowFileAccess = false
                 settings.allowContentAccess = false
                 settings.blockNetworkLoads = true
                 settings.domStorageEnabled = false
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
-                        val scheme = req.url.scheme ?: ""
-                        return if (scheme == "http" || scheme == "https")
-                            WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                        else null
+                        val path = req.url.path ?: ""
+                        val allowed = req.url.scheme == "file" && path.contains("/cache/epub-")
+                        return if (allowed) try {
+                            WebResourceResponse("image/*", null, File(path).inputStream())
+                        } catch (t: Throwable) { WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))) }
+                        else WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                     }
                     override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean = true
                 }
             }
         }, update = { wv ->
             if (wv.tag != wrapped) { wv.tag = wrapped; wv.loadDataWithBaseURL("file:///android_asset/", wrapped, "text/html", "utf-8", null) }
-        },
+        }, onRelease = { wv -> wv.stopLoading(); wv.loadUrl("about:blank"); wv.destroy() },
             modifier = Modifier.fillMaxSize())
     }
 }
@@ -426,38 +474,45 @@ fun TextReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) 
     var text by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
+    var editable by remember { mutableStateOf(false) }
+    var original by remember { mutableStateOf("") }
     var msg by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     LaunchedEffect(file) {
-        text = withContext(Dispatchers.IO) {
+        val result = withContext(Dispatchers.IO) {
             try {
-                if (file.length() > 5 * 1024 * 1024) "[File over 5MB, showing first part]\n" +
-                    file.inputStream().use { val b = ByteArray(5 * 1024 * 1024); val n = it.read(b); String(b, 0, maxOf(n,0), Charsets.UTF_8) }
-                else file.readText(Charsets.UTF_8)
-            } catch (t: Throwable) { ErrLog.add("text-read", t); "Could not read: ${t.message}" }
+                if (file.length() > 5 * 1024 * 1024) ("[File over 5MB, showing first part. Editing disabled so the rest is never overwritten.]\n" +
+                    file.inputStream().use { val b = ByteArray(5 * 1024 * 1024); val n = it.read(b); String(b, 0, maxOf(n,0), Charsets.UTF_8) }) to false
+                else try { val dec = Charsets.UTF_8.newDecoder().onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                        dec.decode(java.nio.ByteBuffer.wrap(file.readBytes())).toString() to true }
+                    catch (t: Throwable) { "[Not valid UTF-8 text. Editing disabled so original bytes are preserved.]\n" + file.readText(Charsets.UTF_8) to false }
+            } catch (t: Throwable) { ErrLog.add("text-read", t); "Could not read: ${t.message}" to false }
         }
+        text = result.first; original = result.first; editable = result.second
         loaded = true; onPosition(doc.progress.ifBlank { "0" })
     }
     Column(Modifier.fillMaxSize()) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!editing) Btn("Edit", fill = true) { editing = true }
+            if (!editing) { if (editable) Btn("Edit", fill = true) { editing = true } else Txt("Read-only (large or unreadable file)", 12, Dim) }
             else {
                 Btn("Save", fill = true) {
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
                             try {
                                 val uri = Uri.parse(doc.uri)
-                                if (uri.scheme == "file") File(uri.path!!).writeText(text, Charsets.UTF_8)
+                                if (uri.scheme == "file") { val target = File(uri.path!!); val tmpF = File.createTempFile(target.name, ".tmp", target.parentFile)
+                                    tmpF.writeText(text, Charsets.UTF_8)
+                                    if (!tmpF.renameTo(target)) { target.writeText(text, Charsets.UTF_8); tmpF.delete() } }
                                 else ctx.contentResolver.openOutputStream(uri, "wt")?.use {
                                     it.write(text.toByteArray(Charsets.UTF_8))
                                 } ?: throw IllegalStateException("no output stream (folder grant is read-only?)")
                                 true
                             } catch (t: Throwable) { ErrLog.add("text-save", t); msg = "Save failed: ${t.javaClass.simpleName}: ${t.message}"; false }
                         }
-                        if (ok) { editing = false; msg = "Saved."; Toast.makeText(ctx, "Saved", Toast.LENGTH_SHORT).show() }
+                        if (ok) { original = text; editing = false; msg = "Saved."; Toast.makeText(ctx, "Saved", Toast.LENGTH_SHORT).show() }
                     }
                 }
-                Btn("Cancel") { editing = false }
+                Btn("Cancel") { text = original; editing = false }
             }
             if (msg.isNotBlank()) Txt(msg, 12, Dim)
         }

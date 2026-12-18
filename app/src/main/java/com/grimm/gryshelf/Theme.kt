@@ -28,16 +28,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// GryShelf v0.3 schema (APDK S2 debate): warm ink + lamp amber, analogous warm
-// (MoonReader shelf / KOReader paper lineage; generic dev dark+cyan banned ERR-5).
-// Contrast on bg: text 15.84, text2 10.03, text3 5.96, accent 8.67, onAccent/accent 8.01.
+// Palette D Director-picked from rendered mockup 2026-12-19: ink/slate/amber/paper-white
+// split-complementary slate(~212) vs amber(~36), 70/20/7/3, contrast text/bg 16.37 accent/bg 8.69.
 object T {
-    val bg = Color(0xFF14100C); val s1 = Color(0xFF1D1812); val s2 = Color(0xFF251E16)
-    val s3 = Color(0xFF2E261B); val s4 = Color(0xFF3A3022)
-    val outline = Color(0xFF3A3022); val outlineStrong = Color(0xFF4D402C)
-    val text = Color(0xFFF3EAD8); val text2 = Color(0xFFC9BBA3); val text3 = Color(0xFFA08E74)
-    val accent = Color(0xFFE0A458); val onAccent = Color(0xFF241708)
-    val accentDim = Color(0x2EE0A458); val danger = Color(0xFFF87171)
+    val bg = Color(0xFF101216); val s1 = Color(0xFF1C2129); val s2 = Color(0xFF232B36)
+    val s3 = Color(0xFF2B3542); val s4 = Color(0xFF46586E)
+    val outline = Color(0xFF2B3542); val outlineStrong = Color(0xFF46586E)
+    val text = Color(0xFFF4EFE6); val text2 = Color(0xFFC7CBD1); val text3 = Color(0xFF9D9B97)
+    val slate = Color(0xFF46586E); val icon = Color(0xFF949CA4)
+    val accent = Color(0xFFE8A33D); val onAccent = Color(0xFF241708)
+    val accentDim = Color(0x2EE8A33D); val danger = Color(0xFFF87171)
     val rChip = 8.dp; val rCard = 12.dp; val rHero = 16.dp
 }
 // legacy aliases (Readers.kt) mapped to tokens
@@ -76,17 +76,20 @@ fun typeIcon(type: String): GIcon = when (type) {
     Column(Modifier.size(48.dp, 60.dp).clip(RoundedCornerShape(6.dp)).background(T.s3)
         .padding(vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween) {
-        Icon(typeIcon(type), T.accent, 22)
+        Icon(typeIcon(type), T.icon, 22)
         Txt(type.take(4), 9, T.text2, bold = true)
     }
 }
-@Composable fun IconBtn(kind: GIcon, desc: String, onClick: () -> Unit) {
+@Composable fun IconBtn(kind: GIcon, desc: String, tint: Color = T.text2, onClick: () -> Unit) {
     val (src, scale) = pressScale()
-    Box(Modifier.size(48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(999.dp))
+    Column(Modifier.widthIn(min=48.dp).heightIn(min=48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(12.dp))
         .clickable(interactionSource = src, indication = null) { onClick() }
-        .semantics { role = Role.Button; contentDescription = desc },
-        contentAlignment = Alignment.Center) { Icon(kind, T.text2, 22) }
+        .semantics { role = Role.Button; contentDescription = desc }
+        .padding(horizontal=4.dp, vertical=4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(kind, tint, 20); Txt(desc, 9, tint, maxLines=1)
+    }
 }
 
 @Composable fun EmptyState(title: String, body: String, action: String? = null, onAction: (() -> Unit)? = null) {
@@ -101,7 +104,7 @@ fun typeIcon(type: String): GIcon = when (type) {
     }
 }
 
-enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text }
+enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus }
 @Composable fun Icon(kind: GIcon, color: Color, size: Int = 24) {
     Canvas(Modifier.size(size.dp)) {
         val w = this.size.width; val h = this.size.height
@@ -131,6 +134,12 @@ enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chev
             GIcon.Sheet -> { line(4f to 4f, 20f to 4f, 20f to 20f, 4f to 20f, close=true); line(4f to 9.3f, 20f to 9.3f); line(4f to 14.6f, 20f to 14.6f); line(9.3f to 4f, 9.3f to 20f); line(14.6f to 4f, 14.6f to 20f) }
             GIcon.Slide -> { line(3f to 5f, 21f to 5f, 21f to 16f, 3f to 16f, close=true); line(12f to 16f, 12f to 20f); line(7f to 21f, 17f to 21f) }
             GIcon.Text -> { line(5f to 6f, 19f to 6f); line(5f to 11f, 19f to 11f); line(5f to 16f, 14f to 16f) }
+            GIcon.List -> { line(8f to 6f, 20f to 6f); line(8f to 12f, 20f to 12f); line(8f to 18f, 20f to 18f); line(4f to 6f, 4.1f to 6f); line(4f to 12f, 4.1f to 12f); line(4f to 18f, 4.1f to 18f) }
+            GIcon.Sun -> { drawCircle(color, w*0.18f, p(12f,12f), style=stroke); line(12f to 3f,12f to 6f); line(12f to 18f,12f to 21f); line(3f to 12f,6f to 12f); line(18f to 12f,21f to 12f) }
+            GIcon.Rotate -> { drawArc(color, 40f, 280f, false, p(5f,5f), androidx.compose.ui.geometry.Size(w*14f/24f,h*14f/24f), style=stroke); line(5f to 3f,5f to 8f,10f to 8f) }
+            GIcon.Share -> { line(12f to 15f,12f to 4f); line(7f to 8f,12f to 3f,17f to 8f); line(5f to 13f,5f to 20f,19f to 20f,19f to 13f) }
+            GIcon.Close -> { line(6f to 6f,18f to 18f); line(18f to 6f,6f to 18f) }
+            GIcon.Minus -> line(5f to 12f,19f to 12f)
         }
     }
 }

@@ -78,6 +78,8 @@ for j in "$LIBS"/*.jar; do
   fi
 done
 (cd "$W/nostage" && zip -q -0 -r "$W/unsigned.apk" lib) || exit 1
+# app assets (viewer engines)
+if [ -d "$PROJ/assets" ]; then (cd "$PROJ" && zip -q -r "$W/unsigned.apk" assets) || exit 1; fi
 unzip -l "$W/unsigned.apk" | grep -E '\.so|classes.*dex'
 "$BT/zipalign" -f -p 4 "$W/unsigned.apk" "$W/aligned.apk" || exit 1
 KS="$HOME/workspace/myu-build/debug.keystore"

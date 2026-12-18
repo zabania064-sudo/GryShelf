@@ -132,13 +132,13 @@ fun App(db: Db, viewUri: String?) {
         status = "Scanning storage..."
         scope.launch {
             val n = withContext(Dispatchers.IO) {
-                var total = 0
+                var total = 0; var complete = true
                 val all = android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()
-                if (all) total += scanAllFiles(ctx, db)
-                else for (perm in ctx.contentResolver.persistedUriPermissions) total += scanTree(ctx, db, perm.uri)
-                total
+                if (all) { val r=scanAllFiles(ctx, db); total+=r.count; complete=r.complete }
+                else for (perm in ctx.contentResolver.persistedUriPermissions) { val r=scanTree(ctx, db, perm.uri); total+=r.count; complete=complete&&r.complete }
+                total to complete
             }
-            status = "Indexed $n documents"; refresh++
+            status = "Indexed ${n.first} documents" + if (n.second) "" else " (partial scan, some folders unreadable; nothing removed)"; refresh++
         }
     }
     LaunchedEffect(Unit) { if (db.counts().isEmpty()) rescanAll() }
@@ -165,7 +165,7 @@ fun App(db: Db, viewUri: String?) {
             status = "Scanning folder..."
             scope.launch {
                 val n = withContext(Dispatchers.IO) { scanTree(ctx, db, uri) }
-                status = "Indexed $n documents"; refresh++
+                status = "Indexed ${n.count} documents" + if (n.complete) "" else " (partial scan; nothing removed)"; refresh++
             }
         }
     }
@@ -175,19 +175,27 @@ fun App(db: Db, viewUri: String?) {
         if (uris.isNotEmpty()) {
             status = "Adding ${uris.size} book(s)..."
             scope.launch {
+                var added = 0; val skipped = mutableListOf<String>(); val failed = mutableListOf<String>()
                 withContext(Dispatchers.IO) {
                     for (uri in uris) {
-                        try { ctx.contentResolver.takePersistableUriPermission(uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (t: Throwable) {}
                         val name = queryName(ctx, uri) ?: "book"
-                        val type = typeOf(name) ?: continue
-                        db.upsert(Doc(uri.toString(), name, name.substringAfterLast('.', ""), type,
-                            0, 0, "", "", "", "", 0, ""))
-                        db.setInLibrary(uri.toString())
-                        if (type == "EPUB") enrichEpub(ctx, db, uri.toString())
+                        try {
+                            val type = typeOf(name)
+                            if (type == null) { skipped.add(name); continue }
+                            try { ctx.contentResolver.takePersistableUriPermission(uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+                            catch (t: Throwable) { failed.add("$name (access may not survive restart)") }
+                            db.upsert(Doc(uri.toString(), name, name.substringAfterLast('.', ""), type,
+                                0, 0, "", "", "", "", 0, ""))
+                            db.setInLibrary(uri.toString()); added++
+                            if (type == "EPUB") enrichEpub(ctx, db, uri.toString())
+                        } catch (t: Throwable) { ErrLog.add("library-add", t); failed.add(name) }
                     }
                 }
-                status = ""; refresh++
+                status = "Added $added to Library" +
+                    (if (skipped.isEmpty()) "" else " · skipped ${skipped.size} unsupported: ${skipped.take(3).joinToString(", ")}" + if (skipped.size > 3) " +${skipped.size - 3} more" else "") +
+                    (if (failed.isEmpty()) "" else " · problems: ${failed.take(3).joinToString(", ")}")
+                refresh++
             }
         }
     }
@@ -198,7 +206,7 @@ fun App(db: Db, viewUri: String?) {
             is Screen.TypeList -> Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Btn("Back") { screen = Screen.Tabs }
-                    Spacer(Modifier.width(12.dp)); Txt(s.type, 24, Paper, bold = true)
+                    Spacer(Modifier.width(12.dp)); Icon(typeIcon(s.type), T.icon, 22); Spacer(Modifier.width(8.dp)); Txt(s.type, 13, Paper, bold = true)
                 }
                 Spacer(Modifier.height(12.dp))
                 val docs = remember(refresh, s.type) { db.byType(s.type) }
@@ -212,14 +220,12 @@ fun App(db: Db, viewUri: String?) {
                             onType = { screen = Screen.TypeList(it) }, onDoc = { openDoc(it) })
                         1 -> FilesTab(db, refresh, onDoc = { openDoc(it) },
                             onAddFolder = { folderLauncher.launch(null) }, onRescan = { rescanAll() })
-                        2 -> LibraryTab(db, refresh, onDoc = { openDoc(it) },
+                        else -> LibraryTab(db, refresh, status, onDoc = { openDoc(it) },
                             onAdd = { bookLauncher.launch(arrayOf("*/*")) })
-                        else -> BookmarksTab(db, refresh, onOpen = { openBookmark(it) },
-                            onChanged = { refresh++ })
                     }
                 }
                 Row(Modifier.fillMaxWidth().background(T.s2).padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    val tabs = listOf("Home" to GIcon.Home, "Files" to GIcon.Folder, "Library" to GIcon.Book, "Bookmarks" to GIcon.Bookmark)
+                    val tabs = listOf("Home" to GIcon.Home, "Files" to GIcon.Folder, "Library" to GIcon.Book)
                     tabs.forEachIndexed { i, (label, icon) ->
                         val sel = tab == i
                         Column(Modifier.weight(1f).heightIn(min = 56.dp)
@@ -266,7 +272,9 @@ fun timeAgo(t: Long): String {
         .clip(RoundedCornerShape(12.dp)).background(T.s1)
         .clickable(interactionSource = src, indication = null) { onClick() }
         .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        val bmp = remember(d.coverPath) { decodeSampled(d.coverPath, 160) }
+        val ctx2 = LocalContext.current
+        val thumbPath by produceState(d.coverPath, d.uri, d.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, d) } }
+        val bmp = remember(thumbPath) { decodeSampled(thumbPath, 160) }
         if (bmp != null) Image(bmp.asImageBitmap(), d.displayTitle,
             Modifier.size(48.dp, 68.dp).clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
         else TypeBadge(d.type)
@@ -301,7 +309,7 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Txt("GryShelf", 20, T.text, bold = true)
+                Txt("GryShelf", 17, T.text, bold = true)
                 Spacer(Modifier.weight(1f))
                 IconBtn(GIcon.Refresh, "Rescan storage") { onRescan() }
             }
@@ -316,9 +324,9 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                             .semantics { role = Role.Button }
                             .padding(vertical = 16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(typeIcon(t), T.accent, 28)
+                            Icon(typeIcon(t), T.icon, 30)
                             Spacer(Modifier.height(8.dp))
-                            Txt(t, 14, T.text, bold = true)
+                            Txt(t, 11, T.text2, bold = true)
                             
                         }
                     }
@@ -327,7 +335,7 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                 Spacer(Modifier.height(10.dp))
             }
             Spacer(Modifier.height(14.dp))
-            Txt("History", 16, T.text, bold = true)
+            Txt("History", 13, T.text2, bold = true)
             Spacer(Modifier.height(10.dp))
             if (recent.isEmpty()) Txt("Nothing read yet. Open a document from Files or Library.", 14, T.text2)
         }
@@ -335,41 +343,20 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
     }
 }
 
-@Composable
-fun BookmarksTab(db: Db, refresh: Int, onOpen: (Bookmark) -> Unit, onChanged: () -> Unit) {
-    val marks = remember(refresh) { db.bookmarks() }
-    Column(Modifier.fillMaxSize()) {
-        Txt("Bookmarks", 20, T.text, bold = true)
-        Spacer(Modifier.height(16.dp))
-        if (marks.isEmpty()) Txt("No bookmarks yet. Tap the bookmark icon while reading.", 14, T.text2)
-        LazyColumn {
-            items(marks) { b ->
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s1)
-                    .clickable { onOpen(b) }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(GIcon.Bookmark, T.accent, 22)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Txt(b.label.ifBlank { b.title }, 15, T.text, bold = true, maxLines = 1)
-                        Txt("${b.title}  ·  ${timeAgo(b.created)}", 12, T.text2, maxLines = 1)
-                    }
-                    IconBtn(GIcon.Back, "Delete bookmark") { db.deleteBookmark(b.id); onChanged() }
-                }
-                Spacer(Modifier.height(8.dp))
-            }
-        }
-    }
-}
 
 data class FileEntry(val uri: Uri, val docId: String, val name: String, val isDir: Boolean, val size: Long, val mtime: Long)
 
-fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntry> {
+var lastListFailed=false
+fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntry> { lastListFailed=false
     val out = mutableListOf<FileEntry>()
     val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
     val cols = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
         DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE,
         DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED)
     try {
-        ctx.contentResolver.query(childrenUri, cols, null, null, null)?.use { c ->
+        val cur = ctx.contentResolver.query(childrenUri, cols, null, null, null)
+        if (cur == null) lastListFailed = true
+        cur?.use { c ->
             while (c.moveToNext()) {
                 val id = c.getString(0) ?: continue
                 val name = c.getString(1) ?: continue
@@ -379,7 +366,7 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
                     if (c.isNull(3)) 0 else c.getLong(3), if (c.isNull(4)) 0 else c.getLong(4)))
             }
         }
-    } catch (t: Throwable) { ErrLog.add("list-children", t) }
+    } catch (t: Throwable) { ErrLog.add("list-children", t); lastListFailed=true }
     return out.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
 }
 
@@ -455,7 +442,7 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
         }
         Spacer(Modifier.height(8.dp))
         Txt("Diagnostics (${ErrLog.count()})", 12, T.text3,
-            modifier = Modifier.clickable { showDiag = true }.padding(vertical = 10.dp))
+            modifier = Modifier.clickable { showDiag = true }.heightIn(min=48.dp).padding(vertical = 10.dp))
     }
     if (showDiag) {
         androidx.compose.ui.window.Dialog(onDismissRequest = { showDiag = false }) {
@@ -478,7 +465,7 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
 }
 
 @Composable
-fun LibraryTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
+fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
     val books = remember(refresh) { db.library() }
     var filter by remember { mutableStateOf("All") }
     val shown = when (filter) {
@@ -489,11 +476,12 @@ fun LibraryTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Txt("Library", 20, T.text, bold = true)
+            Icon(GIcon.Book, T.icon, 22); Spacer(Modifier.width(8.dp)); Txt("Library", 15, T.text, bold = true)
             Spacer(Modifier.weight(1f))
             IconBtn(GIcon.Plus, "Add books") { onAdd() }
         }
-        
+        if (status.isNotBlank()) Txt(status, 12, T.accent)
+
         Spacer(Modifier.height(16.dp))
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("All", "Reading", "Unread", "Finished").forEach { f -> Chip(f, filter == f) { filter = f } }
@@ -504,12 +492,14 @@ fun LibraryTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(20.dp)) {
             items(shown) { b ->
                 Column(Modifier.clickable { onDoc(b) }) {
-                    val bmp = remember(b.coverPath) { decodeSampled(b.coverPath, 300) }
+                    val ctx2 = LocalContext.current
+                    val thumbPath by produceState(b.coverPath, b.uri, b.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, b) } }
+                    val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
                     Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp)).background(T.s2)) {
                         if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
                             Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                         else Column(Modifier.fillMaxSize().padding(12.dp)) {
-                            Txt(b.displayTitle.take(1).uppercase(), 28, T.accent, bold = true)
+                            Icon(typeIcon(b.type), T.icon, 30)
                             Spacer(Modifier.height(8.dp)); Txt(b.displayTitle, 13, T.text, bold = true, maxLines = 2)
                         }
                         val pct = progressPct(b.progress)
@@ -556,7 +546,8 @@ fun queryName(ctx: Context, uri: Uri): String? = try {
     }
 } catch (t: Throwable) { ErrLog.add("query-name", t); null }
 
-fun scanAllFiles(ctx: Context, db: Db): Int {
+data class ScanResult(val count:Int,val complete:Boolean)
+fun scanAllFiles(ctx: Context, db: Db): ScanResult {
     val seen = mutableSetOf<String>(); var count = 0; var complete = true
     val root = Environment.getExternalStorageDirectory()
     fun walk(dir: File, depth: Int) {
@@ -579,16 +570,19 @@ fun scanAllFiles(ctx: Context, db: Db): Int {
         }
     }
     try { walk(root, 0); if (complete) db.pruneTree("allfiles", seen) else ErrLog.add("scan-all", "truncated walk, prune skipped") }
-    catch (t: Throwable) { ErrLog.add("scan-all", t) }
-    return count
+    catch (t: Throwable) { ErrLog.add("scan-all", t); complete=false }
+    return ScanResult(count, complete)
 }
 
-fun scanTree(ctx: Context, db: Db, treeUri: Uri): Int {
+val scanLock = Any()
+fun scanTree(ctx: Context, db: Db, treeUri: Uri): ScanResult = synchronized(scanLock) { scanTreeInner(ctx, db, treeUri) }
+fun scanTreeInner(ctx: Context, db: Db, treeUri: Uri): ScanResult {
     val seen = mutableSetOf<String>()
-    var count = 0
+    var count = 0; var complete = true
     fun walk(docId: String, depth: Int) {
-        if (depth > 12) return
-        for (e in listChildren(ctx, treeUri, docId)) {
+        if (depth > 12) { complete=false; return }
+        val kids=listChildren(ctx, treeUri, docId); if (lastListFailed) complete=false
+        for (e in kids) {
             if (e.isDir) { if (!e.name.startsWith(".")) walk(e.docId, depth + 1); continue }
             val type = typeOf(e.name) ?: continue
             val uri = e.uri.toString()
@@ -603,23 +597,26 @@ fun scanTree(ctx: Context, db: Db, treeUri: Uri): Int {
     }
     try {
         walk(DocumentsContract.getTreeDocumentId(treeUri), 0)
-        db.pruneTree(treeUri.toString(), seen)
-    } catch (t: Throwable) { ErrLog.add("scan", t) }
-    return count
+        if (complete && seen.isNotEmpty()) db.pruneTree(treeUri.toString(), seen)
+        else ErrLog.add("scan", "incomplete/empty SAF walk, prune skipped")
+    } catch (t: Throwable) { ErrLog.add("scan", t); complete=false }
+    return ScanResult(count, complete)
 }
 
 fun copyToCache(ctx: Context, uriStr: String, ext: String): File? {
     val uri = Uri.parse(uriStr)
     val dir = File(ctx.cacheDir, "docs").apply { mkdirs() }
-    val out = File(dir, "${hash(uriStr)}.$ext")
+    val safeExt = ext.filter { it.isLetterOrDigit() }.take(8).ifBlank { "bin" }
+    val out = File(dir, "${hash(uriStr)}.$safeExt")
     return try {
         if (uri.scheme == "file") {
             val src = File(uri.path ?: return null)
             if (out.exists() && out.length() == src.length() && out.lastModified() >= src.lastModified()) return out
-            src.inputStream().use { input -> out.outputStream().use { input.copyTo(it) } }
+            val tmp = File.createTempFile(out.name, ".tmp", dir); src.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }; if (!tmp.renameTo(out)) { tmp.copyTo(out, overwrite=true); tmp.delete() }
         } else {
+            val tmp = File.createTempFile(out.name, ".tmp", dir)
             ctx.contentResolver.openInputStream(uri)?.use { input ->
-                out.outputStream().use { output ->
+                tmp.outputStream().use { output ->
                     val buf = ByteArray(64 * 1024); var total = 0L
                     while (true) {
                         val n = input.read(buf); if (n < 0) break
@@ -629,6 +626,7 @@ fun copyToCache(ctx: Context, uriStr: String, ext: String): File? {
                     }
                 }
             } ?: return null
+            if (!tmp.renameTo(out)) { tmp.copyTo(out, overwrite=true); tmp.delete() }
         }
         out
     } catch (t: Throwable) { ErrLog.add("copy-cache", t); null }
@@ -637,6 +635,7 @@ fun copyToCache(ctx: Context, uriStr: String, ext: String): File? {
 fun enrichEpub(ctx: Context, db: Db, uri: String) {
     try {
         val f = copyToCache(ctx, uri, "epub") ?: return
+        if (zipPreflight(f) != null) { ErrLog.add("epub-meta","preflight rejected"); return }
         val meta = JSONObject(Native.nativeEpubMeta(f.absolutePath))
         if (meta.has("error")) { ErrLog.add("epub-meta", meta.optString("error")); return }
         var coverPath = ""
@@ -646,6 +645,7 @@ fun enrichEpub(ctx: Context, db: Db, uri: String) {
             val out = File(dir, "${hash(uri)}.img")
             if (Native.nativeExtractEntry(f.absolutePath, cover, out.absolutePath)) coverPath = out.absolutePath
         }
-        db.setMeta(uri, meta.optString("title"), meta.optString("author"), coverPath)
+        val oldCover = db.get(uri)?.coverPath ?: ""
+        db.setMeta(uri, meta.optString("title"), meta.optString("author"), coverPath.ifBlank { oldCover })
     } catch (t: Throwable) { ErrLog.add("enrich-epub", t) }
 }
