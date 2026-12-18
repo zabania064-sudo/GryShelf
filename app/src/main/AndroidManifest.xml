@@ -33,6 +33,7 @@
                 <data android:mimeType="text/markdown" />
             </intent-filter>
         </activity>
+    <activity android:name=".OfficeActivity" android:exported="false" android:process=":office" android:configChanges="orientation|screenSize|keyboardHidden" android:theme="@style/Theme.GryShelf"/>
     <provider android:name="androidx.core.content.FileProvider" android:authorities="com.grimm.gryshelf.files" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/></provider>
     </application>
 </manifest>

@@ -147,7 +147,8 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             error.isNotBlank() -> Txt(error, 14, Dim)
             file == null -> Txt("Opening...", 14, Dim)
             else -> key(jumpKey, doc.type) { when (doc.type) {
-                "PDF", "DOCX", "XLSX", "PPTX" ->
+                "DOCX", "XLSX", "PPTX" -> OfficeSpikeLauncher(db, doc, file!!) { position = it }
+                "PDF" ->
                     WebDocReader(db, doc.copy(progress = position), file!!, jumpTo) { position = it }
                 "EPUB" -> EpubReader(db, doc.copy(progress = position), file!!) { position = it }
                 else -> TextReader(db, doc, file!!) { position = it }
@@ -528,6 +529,57 @@ fun TextReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) 
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 Txt(text, 15, Paper)
             }
+        }
+    }
+}
+
+// LibreOffice spike launcher: OpenPane in :office process; WebView fallback retained.
+@Composable
+fun OfficeSpikeLauncher(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit) {
+    val ctx = LocalContext.current
+    var launched by remember { mutableStateOf(false) }
+    var fallback by remember { mutableStateOf(false) }
+    var showLog by remember { mutableStateOf(false) }
+    var logText by remember { mutableStateOf("") }
+    LaunchedEffect(launched) {
+        if (launched) { kotlinx.coroutines.delay(3000)
+            try { val pos = File(ctx.filesDir, "office-progress.txt").readText().trim()
+                if (pos.isNotBlank()) { db.setProgress(doc.uri, pos); onPosition(pos) } } catch (_: Throwable) {} }
+    }
+    if (fallback) {
+        WebDocReader(db, doc, file, null, onPosition); return
+    }
+    Column(Modifier.fillMaxSize()) {
+        Txt("LibreOffice engine (spike). Monitor logs PSS, CPU, network attempts (OS-blocked, no INTERNET permission).", 12, Dim)
+        Spacer(Modifier.height(8.dp))
+        Row {
+            Btn("Open with LibreOffice", fill = true) {
+                SpikeMonitor.log(ctx, "main", "launch office ${doc.displayTitle}")
+                SpikeMonitor.sample(ctx, "main-pre-launch")
+                val i = Intent(ctx, OfficeActivity::class.java)
+                    .putExtra("file", file.absolutePath).putExtra("title", doc.displayTitle)
+                ctx.startActivity(i); launched = true
+            }
+            Spacer(Modifier.width(8.dp))
+            Btn("WebView fallback") { fallback = true }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row {
+            Btn(if (showLog) "Hide monitor log" else "Monitor log") {
+                showLog = !showLog; if (showLog) logText = SpikeMonitor.read(ctx)
+            }
+            Spacer(Modifier.width(8.dp))
+            Btn("Refresh progress") {
+                try {
+                    val pos = File(ctx.filesDir, "office-progress.txt").readText().trim()
+                    if (pos.isNotBlank()) { db.setProgress(doc.uri, pos); onPosition(pos) }
+                } catch (_: Throwable) {}
+                logText = SpikeMonitor.read(ctx)
+            }
+        }
+        if (launched) Txt("Office reader opened in its own process. Close it there; progress syncs via Refresh progress.", 11, Dim)
+        if (showLog) Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).background(T.s1).padding(8.dp)) {
+            Txt(logText.ifBlank { "(empty)" }, 10, T.text2)
         }
     }
 }
