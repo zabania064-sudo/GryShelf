@@ -39,6 +39,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -61,8 +69,6 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 
-val Ink = Color(0xFF000000); val Paper = Color(0xFFFFFFFF)
-val Dim = Color(0xFF9A9A9A); val Panel = Color(0xFF141414); val Line = Color(0xFF333333)
 
 fun hash(s: String): String =
     MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
@@ -83,18 +89,23 @@ sealed class Screen {
     data class Reader(val doc: Doc) : Screen()
 }
 
-@Composable fun Txt(s: String, size: Int = 15, color: Color = Paper, bold: Boolean = false, modifier: Modifier = Modifier) {
+@Composable fun Txt(s: String, size: Int = 15, color: Color = Paper, bold: Boolean = false, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
     androidx.compose.foundation.text.BasicText(s, modifier,
-        style = TextStyle(color = color, fontSize = size.sp, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal))
+         maxLines = maxLines, overflow = TextOverflow.Ellipsis,
+        style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size*1.4).sp, fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal))
 }
 @Composable fun Btn(label: String, modifier: Modifier = Modifier, fill: Boolean = false, onClick: () -> Unit) {
-    Box(modifier.border(1.dp, Paper).background(if (fill) Paper else Ink)
-        .clickable { onClick() }.padding(horizontal = 14.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
-        Txt(label, 14, if (fill) Ink else Paper, bold = fill)
+    val (src, scale) = pressScale()
+    Box(modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(12.dp)).background(if (fill) T.accent else T.s3)
+        .clickable(interactionSource = src, indication = null) { onClick() }
+        .semantics { role = Role.Button }
+        .padding(horizontal = 18.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
+        Txt(label, 14, if (fill) T.onAccent else T.text, bold = true)
     }
 }
 @Composable fun Field(value: String, hint: String, modifier: Modifier = Modifier, minLines: Int = 1, onChange: (String) -> Unit) {
-    Box(modifier.border(1.dp, Line).background(Panel).padding(10.dp)) {
+    Box(modifier.heightIn(min = 52.dp).clip(RoundedCornerShape(12.dp)).background(T.s3).padding(14.dp)) {
         if (value.isEmpty()) Txt(hint, 14, Dim)
         BasicTextField(value, onChange, Modifier.fillMaxWidth().heightIn(min = (minLines * 22).dp),
             textStyle = TextStyle(color = Paper, fontSize = 15.sp))
@@ -143,9 +154,9 @@ fun App(db: Db, viewUri: String?) {
     Box(Modifier.fillMaxSize().background(Ink)) {
         when (val s = screen) {
             is Screen.Reader -> ReaderScreen(db, s.doc, onBack = { screen = Screen.Tabs; refresh++ })
-            is Screen.TypeList -> Column(Modifier.fillMaxSize().padding(16.dp)) {
+            is Screen.TypeList -> Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Btn("< Back") { screen = Screen.Tabs }
+                    Btn("Back") { screen = Screen.Tabs }
                     Spacer(Modifier.width(12.dp)); Txt(s.type, 24, Paper, bold = true)
                 }
                 Spacer(Modifier.height(12.dp))
@@ -154,7 +165,7 @@ fun App(db: Db, viewUri: String?) {
                 LazyColumn { items(docs) { d -> DocRow(d) { openDoc(d) } } }
             }
             is Screen.Tabs -> Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f).padding(16.dp)) {
+                Box(Modifier.weight(1f).padding(horizontal = 20.dp, vertical = 16.dp)) {
                     when (tab) {
                         0 -> HomeTab(db, refresh, status,
                             onAddFolder = { folderLauncher.launch(null) },
@@ -175,11 +186,19 @@ fun App(db: Db, viewUri: String?) {
                         else -> MakeTab(db, onCreated = { refresh++; tab = 2 })
                     }
                 }
-                Row(Modifier.fillMaxWidth().border(1.dp, Line).background(Ink)) {
-                    listOf("Home", "Files", "Library", "Make").forEachIndexed { i, label ->
-                        Box(Modifier.weight(1f).background(if (tab == i) Paper else Ink)
-                            .clickable { tab = i }.padding(vertical = 14.dp), contentAlignment = Alignment.Center) {
-                            Txt(label, 14, if (tab == i) Ink else Paper, bold = tab == i)
+                Row(Modifier.fillMaxWidth().background(T.s2).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    val tabs = listOf("Home" to GIcon.Home, "Files" to GIcon.Folder, "Library" to GIcon.Book, "Make" to GIcon.Plus)
+                    tabs.forEachIndexed { i, (label, icon) ->
+                        val sel = tab == i
+                        Column(Modifier.weight(1f).heightIn(min = 56.dp)
+                            .clip(RoundedCornerShape(16.dp)).background(if (sel) T.accentDim else Color.Transparent)
+                            .clickable { tab = i }
+                            .semantics { role = Role.Tab; selected = sel }
+                            .padding(vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(icon, if (sel) T.accent else T.text3, 24)
+                            Spacer(Modifier.height(4.dp))
+                            Txt(label, 11, if (sel) T.accent else T.text3, bold = sel)
                         }
                     }
                 }
@@ -189,11 +208,25 @@ fun App(db: Db, viewUri: String?) {
 }
 
 @Composable fun DocRow(d: Doc, onClick: () -> Unit) {
-    Column(Modifier.fillMaxWidth().clickable { onClick() }.padding(vertical = 10.dp)) {
-        Txt(d.displayTitle, 16, Paper, bold = true)
-        Txt("${d.type}  ·  ${fmtSize(d.size)}${if (d.author.isNotBlank()) "  ·  ${d.author}" else ""}", 12, Dim)
-        Spacer(Modifier.height(6.dp)); Box(Modifier.fillMaxWidth().height(1.dp).background(Line))
+    val (src, scale) = pressScale()
+    Row(Modifier.fillMaxWidth().graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(12.dp)).background(T.s1)
+        .clickable(interactionSource = src, indication = null) { onClick() }
+        .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        val bmp = remember(d.coverPath) { decodeSampled(d.coverPath, 160) }
+        if (bmp != null) Image(bmp.asImageBitmap(), d.displayTitle,
+            Modifier.size(44.dp, 60.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+        else TypeBadge(d.type)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Txt(d.displayTitle, 16, T.text, bold = true, maxLines = 2)
+            Txt("${d.type}${if (d.size>0) "  ·  ${fmtSize(d.size)}" else ""}${if (d.author.isNotBlank()) "  ·  ${d.author}" else ""}", 12, T.text2)
+            val pct = progressPct(d.progress)
+            if (pct in 1..99) { Spacer(Modifier.height(8.dp)); ProgressBar(pct); Spacer(Modifier.height(4.dp)); Txt("$pct% read", 11, T.text3) }
+        }
+        Icon(GIcon.Chevron, T.text3, 20)
     }
+    Spacer(Modifier.height(8.dp))
 }
 fun fmtSize(n: Long): String = when {
     n <= 0 -> ""; n < 1024 -> "$n B"; n < 1024 * 1024 -> "${n / 1024} KB"
@@ -209,39 +242,72 @@ fun HomeTab(db: Db, refresh: Int, status: String, onAddFolder: () -> Unit, onRes
     var showDiag by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
-            Txt("GryShelf", 32, Paper, bold = true)
-            Txt(Native.version() + "  ·  no internet, no account", 12, Dim)
-            Spacer(Modifier.height(16.dp))
-            // type tiles, two per row
-            DOC_TYPES.chunked(2).forEach { row ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    row.forEach { t ->
-                        Box(Modifier.weight(1f).border(1.dp, Paper).clickable { onType(t) }.padding(16.dp)) {
-                            Column { Txt(t, 20, Paper, bold = true); Txt("${counts[t] ?: 0} files", 12, Dim) }
-                        }
+            Txt("GRYSHELF", 11, T.accent, bold = true)
+            Spacer(Modifier.height(4.dp))
+            val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+            Txt(when { hour < 12 -> "Good morning"; hour < 18 -> "Good afternoon"; else -> "Good evening" }, 28, T.text, bold = true)
+            Txt("Your shelf. No internet, no account.", 13, T.text2)
+            Spacer(Modifier.height(20.dp))
+            val hero = recent.firstOrNull()
+            if (hero != null) {
+                Txt("CONTINUE READING", 11, T.text3, bold = true)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(T.s2)
+                    .clickable { onDoc(hero) }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val bmp = remember(hero.coverPath) { decodeSampled(hero.coverPath, 240) }
+                    if (bmp != null) Image(bmp.asImageBitmap(), hero.displayTitle,
+                        Modifier.size(64.dp, 92.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+                    else TypeBadge(hero.type)
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Txt(hero.displayTitle, 17, T.text, bold = true, maxLines = 2)
+                        if (hero.author.isNotBlank()) Txt(hero.author, 13, T.text2)
+                        val pct = progressPct(hero.progress)
+                        Spacer(Modifier.height(12.dp)); ProgressBar(pct)
+                        Spacer(Modifier.height(6.dp))
+                        Txt(if (pct > 0) "$pct% read  ·  ${hero.type}" else hero.type, 12, T.text3)
                     }
-                    if (row.size == 1) Spacer(Modifier.weight(1f))
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(20.dp))
             }
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth()) {
+                val total = counts.values.sum()
+                listOf("$total" to "Documents", "${counts["EPUB"] ?: 0}" to "In Library",
+                    "${ctx.contentResolver.persistedUriPermissions.size}" to "Folders").forEach { (n, l) ->
+                    Column(Modifier.weight(1f)) { Txt(n, 22, T.text, bold = true); Txt(l, 12, T.text3) }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+            Txt("BROWSE BY TYPE", 11, T.text3, bold = true)
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                DOC_TYPES.forEach { t ->
+                    Column(Modifier.width(104.dp).clip(RoundedCornerShape(12.dp)).background(T.s1)
+                        .clickable { onType(t) }.padding(16.dp)) {
+                        TypeBadge(t); Spacer(Modifier.height(12.dp))
+                        Txt(t, 15, T.text, bold = true); Txt("${counts[t] ?: 0} files", 12, T.text3)
+                    }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Btn("Add folder", fill = true) { onAddFolder() }
                 Btn("Rescan") { onRescan() }
                 Btn("Diagnostics") { showDiag = true }
             }
-            if (status.isNotBlank()) { Spacer(Modifier.height(8.dp)); Txt(status, 13, Dim) }
+            if (status.isNotBlank()) { Spacer(Modifier.height(12.dp)); Txt(status, 13, T.accent) }
             Spacer(Modifier.height(8.dp))
-            Txt("Tip: Android cannot grant the Download folder itself. Pick a subfolder inside it, like Download/Books.", 12, Dim)
-            Spacer(Modifier.height(20.dp))
-            Txt("Recent", 20, Paper, bold = true)
-            if (recent.isEmpty()) Txt("Nothing opened yet.", 14, Dim)
+            Txt("Tip: Android cannot grant the Download folder itself. Pick a subfolder inside it, like Download/Books.", 12, T.text3)
+            Spacer(Modifier.height(24.dp))
+            Txt("RECENT", 11, T.text3, bold = true)
+            Spacer(Modifier.height(8.dp))
+            if (recent.isEmpty()) EmptyState("Your shelf is empty", "Add a folder and GryShelf will index your documents.", "Add folder") { onAddFolder() }
         }
         items(recent) { d -> DocRow(d) { onDoc(d) } }
     }
     if (showDiag) {
         androidx.compose.ui.window.Dialog(onDismissRequest = { showDiag = false }) {
-            Column(Modifier.background(Panel).border(1.dp, Paper).padding(16.dp).verticalScroll(rememberScrollState())) {
+            Column(Modifier.clip(RoundedCornerShape(16.dp)).background(T.s2).padding(20.dp).verticalScroll(rememberScrollState())) {
                 Txt("Diagnostics (${ErrLog.count()} errors)", 18, Paper, bold = true)
                 Spacer(Modifier.height(8.dp)); Txt(ErrLog.all(), 12, Paper)
                 Spacer(Modifier.height(12.dp))
@@ -300,7 +366,7 @@ fun FilesTab(db: Db, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit) {
     }
     LaunchedEffect(tree, stack) { load() }
     Column(Modifier.fillMaxSize()) {
-        Txt("Files", 28, Paper, bold = true)
+        Txt("FILES", 11, T.accent, bold = true); Spacer(Modifier.height(4.dp)); Txt("Files", 28, T.text, bold = true)
         if (trees.isEmpty()) {
             Spacer(Modifier.height(12.dp)); Txt("No folders granted yet.", 14, Dim)
             Spacer(Modifier.height(12.dp)); Btn("Add folder", fill = true) { onAddFolder() }
@@ -321,18 +387,23 @@ fun FilesTab(db: Db, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit) {
             LazyColumn {
                 items(entries) { e ->
                     val type = if (e.isDir) null else typeOf(e.name)
-                    Column(Modifier.fillMaxWidth().clickable {
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s1).clickable {
                         if (e.isDir) stack = stack + (e.docId to e.name)
                         else if (type != null) {
                             val doc = Doc(e.uri.toString(), e.name, e.name.substringAfterLast('.', ""), type,
                                 e.size, e.mtime, tree.toString(), "", "", "", 0, "")
                             db.upsert(doc); onDoc(db.get(doc.uri) ?: doc)
                         } else Toast.makeText(ctx, "Unsupported type", Toast.LENGTH_SHORT).show()
-                    }.padding(vertical = 10.dp)) {
-                        Txt((if (e.isDir) "▸ " else "") + e.name, 15, if (e.isDir || type != null) Paper else Dim)
-                        if (!e.isDir) Txt(fmtSize(e.size), 12, Dim)
-                        Spacer(Modifier.height(6.dp)); Box(Modifier.fillMaxWidth().height(1.dp).background(Line))
+                    }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (e.isDir) Icon(GIcon.Folder, T.accent, 28) else TypeBadge(type ?: "FILE")
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Txt(e.name, 15, if (e.isDir || type != null) T.text else T.text3, bold = e.isDir)
+                            if (!e.isDir && e.size > 0) Txt(fmtSize(e.size), 12, T.text3)
+                        }
+                        if (e.isDir) Icon(GIcon.Chevron, T.text3, 20)
                     }
+                    Spacer(Modifier.height(8.dp))
                 }
             }
         }
@@ -342,27 +413,47 @@ fun FilesTab(db: Db, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit) {
 @Composable
 fun LibraryTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit) {
     val books = remember(refresh) { db.library() }
+    var filter by remember { mutableStateOf("All") }
+    val shown = when (filter) {
+        "Reading" -> books.filter { progressPct(it.progress) in 1..99 }
+        "Finished" -> books.filter { progressPct(it.progress) >= 100 }
+        "Unread" -> books.filter { progressPct(it.progress) == 0 }
+        else -> books
+    }
     Column(Modifier.fillMaxSize()) {
-        Txt("Library", 28, Paper, bold = true)
-        Txt("${books.size} books", 12, Dim)
-        Spacer(Modifier.height(12.dp))
-        if (books.isEmpty()) Txt("No EPUBs indexed yet. Add a folder from Home, or make a book in Make.", 14, Dim)
-        LazyVerticalGrid(GridCells.Fixed(3), horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            items(books) { b ->
+        Txt("LIBRARY", 11, T.accent, bold = true); Spacer(Modifier.height(4.dp))
+        Txt("Library", 28, T.text, bold = true)
+        Txt("${books.size} books", 13, T.text2)
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("All", "Reading", "Unread", "Finished").forEach { f -> Chip(f, filter == f) { filter = f } }
+        }
+        Spacer(Modifier.height(16.dp))
+        if (shown.isEmpty()) EmptyState("No books here yet", "Add a folder from Home, or make a book in Make.")
+        LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            items(shown) { b ->
                 Column(Modifier.clickable { onDoc(b) }) {
                     val bmp = remember(b.coverPath) { decodeSampled(b.coverPath, 300) }
-                    Box(Modifier.fillMaxWidth().aspectRatio(0.68f).border(1.dp, Line).background(Panel),
-                        contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp)).background(T.s2)) {
                         if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
                             Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                        else Txt(b.displayTitle.take(24), 13, Paper, bold = true, modifier = Modifier.padding(8.dp))
+                        else Column(Modifier.fillMaxSize().padding(12.dp)) {
+                            Txt(b.displayTitle.take(1).uppercase(), 28, T.accent, bold = true)
+                            Spacer(Modifier.height(8.dp)); Txt(b.displayTitle, 13, T.text, bold = true, maxLines = 2)
+                        }
+                        val pct = progressPct(b.progress)
+                        if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                            .background(Color(0xB3000000)).padding(6.dp)) { ProgressBar(pct) }
+                        if (pct >= 100) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)
+                            .clip(RoundedCornerShape(999.dp)).background(T.accent).padding(6.dp)) {
+                            Icon(GIcon.Check, T.onAccent, 14)
+                        }
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Txt(b.displayTitle, 12, Paper, bold = true)
-                    if (b.author.isNotBlank()) Txt(b.author, 11, Dim)
-                    val pct = progressPct(b.progress)
-                    if (pct > 0) Txt("$pct% read", 11, Dim)
+                    Spacer(Modifier.height(8.dp))
+                    Txt(b.displayTitle, 13, T.text, bold = true, maxLines = 2)
+                    Txt(listOf(b.author, if (progressPct(b.progress) > 0) "${progressPct(b.progress)}%" else "")
+                        .filter { it.isNotBlank() }.joinToString("  ·  ").ifBlank { "EPUB" }, 11, T.text3)
                 }
             }
         }
@@ -398,7 +489,7 @@ fun MakeTab(db: Db, onCreated: () -> Unit) {
     val scope = rememberCoroutineScope()
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            Txt("Bookmaker", 28, Paper, bold = true)
+            Txt("MAKE", 11, T.accent, bold = true); Spacer(Modifier.height(4.dp)); Txt("Bookmaker", 28, T.text, bold = true)
             Txt("Turn text into an EPUB on your Library shelf.", 12, Dim)
             Spacer(Modifier.height(12.dp))
             Field(title, "Book title", Modifier.fillMaxWidth()) { title = it }

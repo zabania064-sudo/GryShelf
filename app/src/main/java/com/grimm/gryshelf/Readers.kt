@@ -26,6 +26,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -55,9 +57,9 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
         file = withContext(Dispatchers.IO) { copyToCache(ctx, doc.uri, doc.ext.ifBlank { "bin" }) }
         if (file == null) error = "Could not open this file. The folder grant may have moved. See Diagnostics."
     }
-    Column(Modifier.fillMaxSize().background(Ink).padding(16.dp)) {
+    Column(Modifier.fillMaxSize().background(T.bg).padding(horizontal = 20.dp, vertical = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Btn("< Back") { onBack() }
+            Btn("Back") { onBack() }
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Txt(doc.displayTitle, 17, Paper, bold = true)
@@ -124,13 +126,12 @@ fun PdfReader(db: Db, doc: Doc, file: File) {
         db.setProgress(doc.uri, page.toString())
     }
     Column(Modifier.fillMaxSize()) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Btn("<") { if (page > 0) page-- }
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Btn("Prev") { if (page > 0) page-- }
             Txt("Page ${page + 1} / $count", 13, Dim)
-            Btn(">") { if (page < count - 1) page++ }
-            Spacer(Modifier.weight(1f))
-            Btn("-") { zoom = (zoom - 0.25f).coerceAtLeast(0.5f) }
-            Btn("+") { zoom = (zoom + 0.25f).coerceAtMost(2f) }
+            Btn("Next") { if (page < count - 1) page++ }
+            Btn("Zoom -") { zoom = (zoom - 0.25f).coerceAtLeast(0.5f) }
+            Btn("Zoom +") { zoom = (zoom + 0.25f).coerceAtMost(2f) }
         }
         Spacer(Modifier.height(8.dp))
         if (error.isNotBlank()) Txt(error, 14, Dim)
@@ -194,31 +195,32 @@ fun EpubReader(db: Db, doc: Doc, file: File) {
         db.setProgress(doc.uri, "$chapter/${spine.size}")
     }
     Column(Modifier.fillMaxSize()) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn("<") { if (chapter > 0) chapter-- }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Btn("Prev") { if (chapter > 0) chapter-- }
             Txt("${chapter + 1} / ${spine.size}", 13, Dim)
-            Btn(">") { if (chapter < spine.size - 1) chapter++ }
+            Btn("Next") { if (chapter < spine.size - 1) chapter++ }
             Btn("Chapters") { showToc = !showToc }
             Spacer(Modifier.weight(1f))
             Btn("A-") { fontSize = (fontSize - 1).coerceAtLeast(13) }
             Btn("A+") { fontSize = (fontSize + 1).coerceAtMost(28) }
             Btn(when (theme) { 0 -> "Dark"; 1 -> "Light"; else -> "Sepia" }) { theme = (theme + 1) % 3 }
         }
-        if (error.isNotBlank()) { Spacer(Modifier.height(8.dp)); Txt(error, 14, Dim) }
+        Spacer(Modifier.height(12.dp)); ProgressBar(if (spine.isEmpty()) 0 else (chapter + 1) * 100 / spine.size); Spacer(Modifier.height(12.dp))
+        if (error.isNotBlank()) { Txt(error, 14, Dim); Spacer(Modifier.height(8.dp)) }
         if (showToc) {
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp).border(1.dp, Line).padding(8.dp)) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp).clip(RoundedCornerShape(12.dp)).background(T.s1).padding(12.dp)) {
                 items(spine.size) { i ->
                     Txt("${i + 1}. ${spine[i].second}", 14, if (i == chapter) Paper else Dim,
                         bold = i == chapter,
-                        modifier = Modifier.fillMaxWidth().clickable { chapter = i; showToc = false }.padding(vertical = 6.dp))
+                        modifier = Modifier.fillMaxWidth().clickable { chapter = i; showToc = false }.heightIn(min = 48.dp).padding(vertical = 12.dp))
                 }
             }
             Spacer(Modifier.height(8.dp))
         }
-        val (bg, fg) = when (theme) { 0 -> "#000000" to "#f2f2f2"; 1 -> "#ffffff" to "#111111"; else -> "#f4ecd8" to "#3b2f1e" }
+        val (bg, fg) = when (theme) { 0 -> "#0A0A0B" to "#E8E6E1"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
         val wrapped = remember(html, fontSize, theme) {
             """<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-            <style>body{background:$bg;color:$fg;font-family:serif;font-size:${fontSize}px;line-height:1.65;padding:16px;margin:0}
+            <style>body{background:$bg;color:$fg;font-family:serif;font-size:${fontSize}px;line-height:1.67;padding:20px;margin:0}
             img{max-width:100%;height:auto} a{color:$fg} h1,h2,h3{line-height:1.3}</style></head><body>$html</body></html>"""
         }
         AndroidView(factory = { c ->
@@ -276,12 +278,12 @@ fun DocxReader(file: File) {
             when (b.optString("kind")) {
                 "table" -> {
                     val rows = b.optJSONArray("rows")
-                    Column(Modifier.border(1.dp, Line)) {
+                    Column(Modifier.clip(RoundedCornerShape(12.dp)).background(T.s1).padding(4.dp)) {
                         if (rows != null) for (r in 0 until rows.length()) {
                             val cells = rows.getJSONArray(r)
                             Row(Modifier.fillMaxWidth()) {
                                 for (c in 0 until cells.length()) {
-                                    Box(Modifier.weight(1f).border(1.dp, Line).padding(6.dp)) {
+                                    Box(Modifier.weight(1f).padding(8.dp)) {
                                         Txt(cells.optString(c), 13, Paper)
                                     }
                                 }
@@ -341,9 +343,9 @@ fun XlsxReader(file: File) {
             items(rows.length()) { r ->
                 val cells = rows.getJSONArray(r)
                 Row {
-                    Box(Modifier.width(44.dp).border(1.dp, Line).padding(6.dp)) { Txt("${r + 1}", 11, Dim) }
+                    Box(Modifier.width(44.dp).background(T.s2).padding(8.dp)) { Txt("${r + 1}", 11, Dim) }
                     for (c in 0 until cells.length()) {
-                        Box(Modifier.width(130.dp).border(1.dp, Line).padding(6.dp)) {
+                        Box(Modifier.width(130.dp).background(if (r % 2 == 0) T.s1 else T.bg).padding(8.dp)) {
                             Txt(cells.optString(c), 13, Paper)
                         }
                     }
@@ -374,14 +376,14 @@ fun PptxReader(file: File) {
     }
     if (error.isNotBlank()) { Txt(error, 14, Dim); return }
     Column(Modifier.fillMaxSize()) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn("<") { if (idx > 0) idx-- }
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Btn("Prev") { if (idx > 0) idx-- }
             Txt("Slide ${idx + 1} / ${slides.size}", 13, Dim)
-            Btn(">") { if (idx < slides.size - 1) idx++ }
+            Btn("Next") { if (idx < slides.size - 1) idx++ }
         }
         Spacer(Modifier.height(10.dp))
         val slide = slides.getOrNull(idx)
-        Column(Modifier.fillMaxSize().border(1.dp, Paper).background(Color(0xFF0A0A0A)).padding(18.dp)
+        Column(Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)).background(T.s1).padding(20.dp)
             .verticalScroll(rememberScrollState())) {
             val texts = slide?.optJSONArray("texts")
             if (texts != null) for (i in 0 until texts.length()) {
@@ -397,7 +399,7 @@ fun PptxReader(file: File) {
                     decodeSampled(out.absolutePath, 900)
                 }
                 bmp?.let {
-                    Image(it.asImageBitmap(), "slide image", Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
+                    Image(it.asImageBitmap(), "slide image", Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.FillWidth)
                     Spacer(Modifier.height(10.dp))
                 }
             }
@@ -449,7 +451,7 @@ fun TextReader(db: Db, doc: Doc, file: File) {
         Spacer(Modifier.height(10.dp))
         if (!loaded) Txt("Loading...", 14, Dim)
         else if (editing) {
-            Box(Modifier.fillMaxSize().border(1.dp, Line).background(Panel).padding(12.dp)
+            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).background(T.s1).padding(16.dp)
                 .verticalScroll(rememberScrollState())) {
                 BasicTextField(text, { text = it }, Modifier.fillMaxWidth(),
                     textStyle = TextStyle(color = Paper, fontSize = 15.sp, lineHeight = 22.sp))
