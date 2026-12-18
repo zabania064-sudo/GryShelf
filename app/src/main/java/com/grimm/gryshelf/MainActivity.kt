@@ -27,6 +27,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -99,11 +101,11 @@ sealed class Screen {
 @Composable fun Btn(label: String, modifier: Modifier = Modifier, fill: Boolean = false, onClick: () -> Unit) {
     val (src, scale) = pressScale()
     Box(modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(12.dp)).background(if (fill) T.accent else T.s3)
+        .clip(RoundedCornerShape(12.dp)).background(if (fill) T.text else T.s2).border(1.dp, if (fill) T.text else T.outline, RoundedCornerShape(12.dp))
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Button }
         .padding(horizontal = 18.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
-        Txt(label, 14, if (fill) T.onAccent else T.text, bold = true)
+        Txt(label, 14, if (fill) T.bg else T.text, bold = true)
     }
 }
 @Composable fun Field(value: String, hint: String, modifier: Modifier = Modifier, minLines: Int = 1, onChange: (String) -> Unit) {
@@ -200,13 +202,14 @@ fun App(db: Db, viewUri: String?) {
         }
     }
     BackHandler(enabled = screen !is Screen.Tabs) { screen = Screen.Tabs; refresh++ }
-    Box(Modifier.fillMaxSize().background(Ink)) {
+    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(
+        listOf(Color(0xFF1A212C), T.bg, T.bg)))) {
         when (val s = screen) {
             is Screen.Reader -> ReaderScreen(db, s.doc, onBack = { screen = Screen.Tabs; refresh++ })
             is Screen.TypeList -> Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Btn("Back") { screen = Screen.Tabs }
-                    Spacer(Modifier.width(12.dp)); Icon(typeIcon(s.type), T.icon, 22); Spacer(Modifier.width(8.dp)); Txt(s.type, 13, Paper, bold = true)
+                    Spacer(Modifier.width(12.dp)); Icon(typeIcon(s.type), T.icon, 22); Spacer(Modifier.width(8.dp)); SerifTxt(s.type, 18, T.text)
                 }
                 Spacer(Modifier.height(12.dp))
                 val docs = remember(refresh, s.type) { db.byType(s.type) }
@@ -224,19 +227,22 @@ fun App(db: Db, viewUri: String?) {
                             onAdd = { bookLauncher.launch(arrayOf("*/*")) })
                     }
                 }
-                Row(Modifier.fillMaxWidth().background(T.s2).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Row(Modifier.fillMaxWidth().background(T.s1).border(1.dp, T.outline).padding(horizontal = 12.dp, vertical = 8.dp)) {
                     val tabs = listOf("Home" to GIcon.Home, "Files" to GIcon.Folder, "Library" to GIcon.Book)
                     tabs.forEachIndexed { i, (label, icon) ->
                         val sel = tab == i
                         Column(Modifier.weight(1f).heightIn(min = 56.dp)
-                            .clip(RoundedCornerShape(16.dp)).background(if (sel) T.accentDim else Color.Transparent)
+                            .clip(RoundedCornerShape(16.dp))
                             .clickable { tab = i }
                             .semantics { role = Role.Tab; selected = sel }
                             .padding(vertical = 8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(icon, if (sel) T.accent else T.text3, 24)
+                            Icon(icon, if (sel) T.text else T.text3, 24)
                             Spacer(Modifier.height(4.dp))
-                            Txt(label, 11, if (sel) T.accent else T.text3, bold = sel)
+                            Txt(label, 11, if (sel) T.text else T.text3, bold = sel)
+                            Spacer(Modifier.height(3.dp))
+                            Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp))
+                                .background(if (sel) T.accent else Color.Transparent))
                         }
                     }
                 }
@@ -266,21 +272,27 @@ fun timeAgo(t: Long): String {
         else -> "${mins / 10080}w ago"
     }
 }
-@Composable fun DocRow(d: Doc, onClick: () -> Unit) {
+@OptIn(ExperimentalFoundationApi::class)
+@Composable fun DocRow(d: Doc, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
     val (src, scale) = pressScale()
     Row(Modifier.fillMaxWidth().graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(12.dp)).background(T.s1)
-        .clickable(interactionSource = src, indication = null) { onClick() }
+        .clip(RoundedCornerShape(12.dp)).background(T.s1).border(1.dp, T.outline, RoundedCornerShape(12.dp))
+        .combinedClickable(interactionSource = src, indication = null,
+            onClick = onClick, onLongClick = onLongClick)
         .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        // cover spine detail
+        Box(Modifier.width(3.dp).height(68.dp).clip(RoundedCornerShape(2.dp)).background(T.s4))
+        Spacer(Modifier.width(10.dp))
         val ctx2 = LocalContext.current
         val thumbPath by produceState(d.coverPath, d.uri, d.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, d) } }
         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 160) }
+        // thumbnail always when one exists; badge only as no-thumbnail fallback
         if (bmp != null) Image(bmp.asImageBitmap(), d.displayTitle,
             Modifier.size(48.dp, 68.dp).clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
         else TypeBadge(d.type)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
-            Txt(d.displayTitle, 16, T.text, bold = true, maxLines = 1)
+            SerifTxt(d.displayTitle, 16, T.text, maxLines = 1)
             Spacer(Modifier.height(2.dp))
             Txt(progressLabel(d), 12, T.text2, maxLines = 1)
             val pct = progressPct(d.progress)
@@ -304,22 +316,31 @@ fun fmtSize(n: Long): String = when {
 @Composable
 fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
             onType: (String) -> Unit, onDoc: (Doc) -> Unit) {
-    val counts = remember(refresh) { db.counts() }
     val recent = remember(refresh) { db.recent() }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Txt("GryShelf", 17, T.text, bold = true)
+                SerifTxt("GryShelf", 24, T.text)
                 Spacer(Modifier.weight(1f))
-                IconBtn(GIcon.Refresh, "Rescan storage") { onRescan() }
+                IconBtn(GIcon.Refresh, "Rescan") { onRescan() }
             }
-            if (status.isNotBlank()) Txt(status, 12, T.accent)
+            if (status.isNotBlank()) Txt(status, 12, T.text2)
+            Spacer(Modifier.height(18.dp))
+            SectionLabel("History")
+            Spacer(Modifier.height(10.dp))
+            if (recent.isEmpty()) Txt("Nothing read yet. Open a document from Files or Library.", 14, T.text2)
+        }
+        items(recent) { d -> DocRow(d) { onDoc(d) } }
+        item {
             Spacer(Modifier.height(16.dp))
+            SectionLabel("Browse by type")
+            Spacer(Modifier.height(10.dp))
             // type grid stacked 3-wide, icons + names, never side-scroll
             DOC_TYPES.chunked(3).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     row.forEach { t ->
                         Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(T.s1)
+                            .border(1.dp, T.outline, RoundedCornerShape(12.dp))
                             .clickable { onType(t) }
                             .semantics { role = Role.Button }
                             .padding(vertical = 16.dp),
@@ -327,22 +348,15 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                             Icon(typeIcon(t), T.icon, 30)
                             Spacer(Modifier.height(8.dp))
                             Txt(t, 11, T.text2, bold = true)
-                            
                         }
                     }
                     repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
                 Spacer(Modifier.height(10.dp))
             }
-            Spacer(Modifier.height(14.dp))
-            Txt("History", 13, T.text2, bold = true)
-            Spacer(Modifier.height(10.dp))
-            if (recent.isEmpty()) Txt("Nothing read yet. Open a document from Files or Library.", 14, T.text2)
         }
-        items(recent) { d -> DocRow(d) { onDoc(d) } }
     }
 }
-
 
 data class FileEntry(val uri: Uri, val docId: String, val name: String, val isDir: Boolean, val size: Long, val mtime: Long)
 
@@ -385,7 +399,7 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Txt("Files", 20, T.text, bold = true)
+            SerifTxt("Files", 22, T.text)
             Spacer(Modifier.weight(1f))
             IconBtn(GIcon.Refresh, "Rescan storage") { onRescan() }
             IconBtn(GIcon.Plus, "Add folder") { onAddFolder() }
@@ -427,7 +441,17 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
                             db.upsert(doc); onDoc(db.get(doc.uri) ?: doc)
                         } else Toast.makeText(ctx, "Unsupported type", Toast.LENGTH_SHORT).show()
                     }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (f.isDirectory) Icon(GIcon.Folder, T.accent, 28) else TypeBadge(type ?: "FILE")
+                        if (f.isDirectory) Icon(GIcon.Folder, T.icon, 28)
+                        else if (type != null) {
+                            val fdoc = remember(f.absolutePath, f.lastModified()) {
+                                db.get(Uri.fromFile(f).toString()) ?: Doc(Uri.fromFile(f).toString(), f.name,
+                                    f.name.substringAfterLast('.', ""), type, f.length(), f.lastModified(), "allfiles", "", "", "", 0, "") }
+                            val tp by produceState("", fdoc.uri, fdoc.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx, fdoc) } }
+                            val fb = remember(tp) { decodeSampled(tp, 160) }
+                            if (fb != null) Image(fb.asImageBitmap(), f.name,
+                                Modifier.size(40.dp, 56.dp).clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
+                            else TypeBadge(type)
+                        } else TypeBadge("FILE")
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Txt(f.name, 15, if (f.isDirectory || type != null) T.text else T.text3,
@@ -464,59 +488,200 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable fun BookCard(b: Doc, onLongClick: () -> Unit, onClick: () -> Unit) {
+    Column(Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
+        val ctx2 = LocalContext.current
+        val thumbPath by produceState(b.coverPath, b.uri, b.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, b) } }
+        val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
+        Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp))
+            .background(T.s2).border(1.dp, T.outline, RoundedCornerShape(12.dp))) {
+            // thumbnail ALWAYS when one exists, incl. inside groups
+            if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
+                Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else Column(Modifier.fillMaxSize().padding(12.dp)) {
+                Icon(typeIcon(b.type), T.icon, 30)
+                Spacer(Modifier.height(8.dp)); SerifTxt(b.displayTitle, 14, T.text, maxLines = 3)
+            }
+            Box(Modifier.align(Alignment.CenterStart).width(3.dp).fillMaxHeight().background(T.s4))
+            val pct = progressPct(b.progress)
+            if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                .background(Color(0xB3101216)).padding(6.dp)) { ProgressBar(pct) }
+            if (pct >= 100) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)
+                .clip(RoundedCornerShape(999.dp)).background(T.s4).padding(6.dp)) {
+                Icon(GIcon.Check, T.text, 14)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        SerifTxt(b.displayTitle, 14, T.text, maxLines = 2)
+        Txt(listOf(b.author, b.type, if (progressPct(b.progress) > 0) "${progressPct(b.progress)}%" else "")
+            .filter { it.isNotBlank() }.joinToString("  ·  "), 11, T.text3, maxLines = 1)
+    }
+}
+
+@Composable fun MenuDialog(title: String, items: List<Pair<String, () -> Unit>>, onDismiss: () -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Column(Modifier.clip(RoundedCornerShape(16.dp)).background(T.s1)
+            .border(1.dp, T.outline, RoundedCornerShape(16.dp)).padding(16.dp)
+            .verticalScroll(rememberScrollState())) {
+            SerifTxt(title, 17, T.text, maxLines = 2)
+            Spacer(Modifier.height(8.dp))
+            items.forEach { (label, act) ->
+                Txt(label, 15, T.text, modifier = Modifier.fillMaxWidth()
+                    .clickable { act() }.heightIn(min = 48.dp).padding(vertical = 13.dp))
+            }
+            Spacer(Modifier.height(4.dp))
+            Btn("Cancel") { onDismiss() }
+        }
+    }
+}
+
+@Composable fun NameDialog(title: String, initial: String, confirm: String,
+                        onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+    var value by remember { mutableStateOf(initial) }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Column(Modifier.clip(RoundedCornerShape(16.dp)).background(T.s1)
+            .border(1.dp, T.outline, RoundedCornerShape(16.dp)).padding(20.dp)) {
+            SerifTxt(title, 18, T.text, maxLines = 2)
+            Spacer(Modifier.height(14.dp))
+            Field(value, "Group name", Modifier.fillMaxWidth()) { value = it }
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Btn(confirm, fill = true) { if (value.isNotBlank()) onConfirm(value.trim()) }
+                Btn("Cancel") { onDismiss() }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
-    val books = remember(refresh) { db.library() }
-    var filter by remember { mutableStateOf("All") }
-    val shown = when (filter) {
-        "Reading" -> books.filter { progressPct(it.progress) in 1..99 }
-        "Finished" -> books.filter { progressPct(it.progress) >= 100 }
-        "Unread" -> books.filter { progressPct(it.progress) == 0 }
-        else -> books
-    }
-    Column(Modifier.fillMaxSize()) {
+    val ctx = LocalContext.current
+    var localRefresh by remember { mutableStateOf(0) }
+    val books = remember(refresh, localRefresh) { db.library() }
+    val groups = remember(refresh, localRefresh) { db.groups() }
+    var tab by remember { mutableStateOf("All") } // All | Groups (no Ungrouped: All covers it)
+    var openGroup by remember { mutableStateOf<Group?>(null) }
+    var menuDoc by remember { mutableStateOf<Doc?>(null) }
+    var menuGroup by remember { mutableStateOf<Group?>(null) }
+    var newGroupFor by remember { mutableStateOf<Doc?>(null) }
+    var creatingGroup by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf<Group?>(null) }
+    var deleting by remember { mutableStateOf<Group?>(null) }
+    fun bump(msg: String? = null) { localRefresh++; if (msg != null) Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() }
+
+    val g = openGroup
+    if (g != null) {
+        val gdocs = remember(refresh, localRefresh, g.id) { db.groupDocs(g.id) }
+        Column(Modifier.fillMaxSize()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconBtn(GIcon.Back, "Back") { openGroup = null }
+                Column(Modifier.weight(1f)) {
+                    SerifTxt(g.label, 20, T.text, maxLines = 1)
+                    Txt("${gdocs.size} book${if (gdocs.size == 1) "" else "s"}", 12, T.text2)
+                }
+                IconBtn(GIcon.Plus, "Add books") { onAdd() }
+            }
+            Spacer(Modifier.height(14.dp))
+            if (gdocs.isEmpty()) EmptyState("No books in this group yet",
+                "Long-press a book in All, then Add to group.")
+            LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                items(gdocs) { b -> BookCard(b, onLongClick = { menuDoc = b }) { onDoc(b) } }
+            }
+        }
+    } else Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Icon(GIcon.Book, T.icon, 22); Spacer(Modifier.width(8.dp)); Txt("Library", 15, T.text, bold = true)
+            SerifTxt("Library", 22, T.text)
             Spacer(Modifier.weight(1f))
+            if (tab == "Groups") IconBtn(GIcon.Plus, "New group") { creatingGroup = true }
             IconBtn(GIcon.Plus, "Add books") { onAdd() }
         }
-        if (status.isNotBlank()) Txt(status, 12, T.accent)
-
-        Spacer(Modifier.height(16.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("All", "Reading", "Unread", "Finished").forEach { f -> Chip(f, filter == f) { filter = f } }
+        if (status.isNotBlank()) Txt(status, 12, T.text2)
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("All", "Groups").forEach { f -> Chip(f, tab == f) { tab = f } }
         }
         Spacer(Modifier.height(16.dp))
-        if (shown.isEmpty()) EmptyState("No books here yet", "Tap the plus to add novels, or rescan from Home.")
-        LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            items(shown) { b ->
-                Column(Modifier.clickable { onDoc(b) }) {
-                    val ctx2 = LocalContext.current
-                    val thumbPath by produceState(b.coverPath, b.uri, b.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, b) } }
-                    val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
-                    Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp)).background(T.s2)) {
-                        if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
-                            Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                        else Column(Modifier.fillMaxSize().padding(12.dp)) {
-                            Icon(typeIcon(b.type), T.icon, 30)
-                            Spacer(Modifier.height(8.dp)); Txt(b.displayTitle, 13, T.text, bold = true, maxLines = 2)
+        if (tab == "All") {
+            if (books.isEmpty()) EmptyState("No books here yet", "Tap the plus to add novels, or rescan from Home.")
+            LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                items(books) { b -> BookCard(b, onLongClick = { menuDoc = b }) { onDoc(b) } }
+            }
+        } else {
+            if (groups.isEmpty()) EmptyState("No groups yet",
+                "Create a group, or long-press a book in All and choose New group with this book.",
+                "New group") { creatingGroup = true }
+            LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                items(groups) { grp ->
+                    Column(Modifier.combinedClickable(onClick = { openGroup = grp },
+                        onLongClick = { menuGroup = grp })) {
+                        val cover = remember(grp.coverUri, localRefresh) { db.get(grp.coverUri) }
+                        val thumbPath by produceState("", grp.coverUri, localRefresh) {
+                            value = if (cover == null) "" else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx, cover) } }
+                        val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
+                        Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp))
+                            .background(T.s2).border(1.dp, T.outline, RoundedCornerShape(12.dp))) {
+                            // group cover = first book added, thumbnail always when it exists
+                            if (bmp != null) Image(bmp.asImageBitmap(), grp.label,
+                                Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            else Column(Modifier.fillMaxSize().padding(12.dp)) {
+                                Icon(GIcon.Folder, T.icon, 30)
+                                Spacer(Modifier.height(8.dp)); SerifTxt(grp.label, 14, T.text, maxLines = 3)
+                            }
+                            Box(Modifier.align(Alignment.CenterStart).width(3.dp).fillMaxHeight().background(T.s4))
                         }
-                        val pct = progressPct(b.progress)
-                        if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                            .background(Color(0xB3000000)).padding(6.dp)) { ProgressBar(pct) }
-                        if (pct >= 100) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)
-                            .clip(RoundedCornerShape(999.dp)).background(T.accent).padding(6.dp)) {
-                            Icon(GIcon.Check, T.onAccent, 14)
-                        }
+                        Spacer(Modifier.height(8.dp))
+                        SerifTxt(grp.label, 14, T.text, maxLines = 2)
+                        Txt("${grp.count} book${if (grp.count == 1) "" else "s"}", 11, T.text3)
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Txt(b.displayTitle, 13, T.text, bold = true, maxLines = 2)
-                    Txt(listOf(b.author, if (progressPct(b.progress) > 0) "${progressPct(b.progress)}%" else "")
-                        .filter { it.isNotBlank() }.joinToString("  ·  ").ifBlank { "EPUB" }, 11, T.text3)
                 }
             }
         }
+    }
+
+    menuDoc?.let { b ->
+        val inGroup = openGroup
+        val items = mutableListOf<Pair<String, () -> Unit>>()
+        items.add("Open" to { menuDoc = null; onDoc(b) })
+        groups.forEach { grp ->
+            items.add("Add to group: ${grp.label}" to {
+                db.addToGroup(grp.id, b.uri); menuDoc = null; bump("Added to ${grp.label}") })
+        }
+        items.add("New group with this book" to { menuDoc = null; newGroupFor = b })
+        if (inGroup != null) items.add("Remove from group" to {
+            db.removeFromGroup(inGroup.id, b.uri); menuDoc = null; bump("Removed from ${inGroup.label}") })
+        items.add("Remove from Library" to {
+            db.removeFromLibrary(b.uri); menuDoc = null; bump("Removed from Library") })
+        MenuDialog(b.displayTitle, items) { menuDoc = null }
+    }
+    menuGroup?.let { grp ->
+        MenuDialog(grp.label, listOf(
+            "Open" to { menuGroup = null; openGroup = grp },
+            "Rename group" to { menuGroup = null; renaming = grp },
+            "Delete group" to { menuGroup = null; deleting = grp }
+        )) { menuGroup = null }
+    }
+    if (creatingGroup) NameDialog("New group", "", "Create",
+        onDismiss = { creatingGroup = false }) { name ->
+        db.createGroup(name); creatingGroup = false; tab = "Groups"; bump("Group created") }
+    newGroupFor?.let { b ->
+        NameDialog("New group with this book", "", "Create",
+            onDismiss = { newGroupFor = null }) { name ->
+            db.createGroup(name, b.uri); newGroupFor = null; bump("Group created") }
+    }
+    renaming?.let { grp ->
+        NameDialog("Rename group", grp.label, "Rename",
+            onDismiss = { renaming = null }) { name ->
+            db.renameGroup(grp.id, name); renaming = null; bump("Renamed") }
+    }
+    deleting?.let { grp ->
+        MenuDialog("Delete group \"${grp.label}\"? Books stay in Library.", listOf(
+            "Delete group" to { db.deleteGroup(grp.id); deleting = null; bump("Group deleted") }
+        )) { deleting = null }
     }
 }
 fun progressPct(progress: String): Int {

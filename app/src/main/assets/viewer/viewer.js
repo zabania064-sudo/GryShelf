@@ -13,16 +13,35 @@ function setPage(c, t){ cur = c; if (t) total = t;
   emit({kind:'position', pos: cur + '/' + total, label: (type==='PPTX'?'Slide ':'Page ') + (cur+1)});
 }
 function fail(e){ msg.style.display='block'; msg.textContent = 'Could not open this document. ' + (e && e.message ? e.message : e) + ' — try Open in… from the top bar.'; emit({kind:'error', message:String(e&&e.message||e)}); }
-// auto-hide chrome: tap toggles (visible buttons remain the primary path, HCI-14)
-let hideTimer; function poke(){ bar.classList.remove('hide'); clearTimeout(hideTimer);
-  hideTimer = setTimeout(()=>{ if(!panel.classList.contains('open')) bar.classList.add('hide'); }, 3500); }
-document.addEventListener('pointerdown', e=>{ if(!bar.contains(e.target) && !panel.contains(e.target)) poke(); });
+// Reader chrome (v0.5): auto-hide 1.2s, scroll hides immediately,
+// center-tap toggles bottom bar + Kotlin top bar together (bridge event).
+// Visible buttons remain the primary path (HCI-14); bar interaction re-arms.
+let chromeVisible = true, hideTimer;
+function setChrome(v, emitIt = true){
+  chromeVisible = v;
+  bar.classList.toggle('hide', !v);
+  if (emitIt) emit({kind:'chrome', visible:v});
+  clearTimeout(hideTimer);
+  if (v) hideTimer = setTimeout(()=>{
+    if (!panel.classList.contains('open') && !$('searchRow').classList.contains('open'))
+      setChrome(false);
+  }, 1200);
+}
+function poke(){ setChrome(true); }
+bar.addEventListener('pointerdown', ()=>poke(), {passive:true});
+let lastScrollY = 0, scrollTick = false;
+window.addEventListener('scroll', ()=>{
+  if (scrollTick) return; scrollTick = true;
+  requestAnimationFrame(()=>{ scrollTick = false;
+    if (Math.abs(window.scrollY - lastScrollY) > 24 && chromeVisible) setChrome(false);
+    lastScrollY = window.scrollY; });
+}, {passive:true});
 poke();
 $('themeBtn').onclick = ()=>{ theme=(theme+1)%3; document.body.className=['','sepia','black'][theme];
   $('themeBtn').classList.toggle('on', theme>0); poke(); };
 $('bright').oninput = e=>{ document.body.style.filter = 'brightness(' + (e.target.value/100) + ')'; };
 $('snapBtn').onclick = ()=>{ snap=!snap; $('snapBtn').classList.toggle('on',snap);
-  docEl.style.scrollSnapType = snap ? 'y mandatory' : ''; poke(); };
+  docEl.style.scrollSnapType = snap ? 'y mandatory' : ''; document.body.classList.toggle('snap', snap); poke(); };
 $('searchBtn').onclick = ()=>{ $('searchRow').classList.toggle('open'); if($('searchRow').classList.contains('open')) $('q').focus(); poke(); };
 $('outlineBtn').onclick = ()=>{ panel.classList.toggle('open'); poke(); };
 let goTo = i=>{}, applyZoom = ()=>{};
@@ -32,10 +51,59 @@ $('zIn').onclick = ()=>{ zoom=Math.min(3,zoom*1.25); applyZoom(); poke(); };
 $('zOut').onclick = ()=>{ zoom=Math.max(.4,zoom/1.25); applyZoom(); poke(); };
 $('fit').onclick = ()=>{ zoom=1; applyZoom(); poke(); };
 $('rotBtn').onclick = ()=>{ rotation=(rotation+90)%360; applyZoom(); poke(); };
-// double-tap zoom (visible +/- equivalents above)
-let lastTap=0; docEl.addEventListener('pointerup', e=>{ const now=Date.now();
-  if(now-lastTap<300){ zoom = zoom>1.2?1:1.8; applyZoom(); } lastTap=now; });
-window.GS = { goTo: i=>goTo(i) };
+// Gestures: pinch = CSS transform preview (<100ms), commit on release with
+// debounced visible-only re-render. Double-tap zoom to point-ish (center
+// anchored). Single center-tap toggles chrome. Buttons are equivalents.
+const pointers = new Map();
+let pinchStart = 0, pinchRatio = 1, downAt = 0, downX = 0, downY = 0, moved = false;
+function previewTransform(ratio){
+  docEl.style.willChange = 'transform';
+  docEl.style.transformOrigin = '50% ' + (window.scrollY + innerHeight/2) + 'px';
+  docEl.style.transform = 'scale(' + ratio + ')';
+}
+function clearPreview(){ docEl.style.transform = ''; docEl.style.willChange = ''; }
+docEl.addEventListener('pointerdown', e=>{
+  pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+  if (pointers.size === 1){ downAt = Date.now(); downX = e.clientX; downY = e.clientY; moved = false; }
+  if (pointers.size === 2){
+    const [a,b] = [...pointers.values()];
+    pinchStart = Math.hypot(a.x-b.x, a.y-b.y); pinchRatio = 1;
+  }
+}, {passive:true});
+docEl.addEventListener('pointermove', e=>{
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+  if (Math.hypot(e.clientX-downX, e.clientY-downY) > 12) moved = true;
+  if (pointers.size === 2 && pinchStart > 0){
+    const [a,b] = [...pointers.values()];
+    pinchRatio = Math.hypot(a.x-b.x, a.y-b.y) / pinchStart;
+    previewTransform(Math.max(.4, Math.min(3, pinchRatio)));
+  }
+}, {passive:true});
+let lastTap = 0;
+function endPointer(e){
+  const wasPinch = pointers.size === 2;
+  pointers.delete(e.pointerId);
+  if (wasPinch && pinchStart > 0){
+    zoom = Math.max(.4, Math.min(3, zoom * pinchRatio));
+    pinchStart = 0; applyZoom(); // clears preview, debounced re-render
+    return;
+  }
+  if (pointers.size > 0 || moved || Date.now() - downAt > 350) return;
+  const now = Date.now();
+  if (now - lastTap < 300){ // double-tap zoom
+    zoom = zoom > 1.2 ? 1 : 1.8; applyZoom(); lastTap = 0; return;
+  }
+  lastTap = now;
+  // single tap: center third toggles chrome (delayed past double-tap window)
+  const x = e.clientX;
+  if (x > innerWidth/3 && x < innerWidth*2/3){
+    setTimeout(()=>{ if (lastTap === now) setChrome(!chromeVisible); }, 310);
+  }
+}
+docEl.addEventListener('pointerup', endPointer, {passive:true});
+docEl.addEventListener('pointercancel', e=>{ pointers.delete(e.pointerId); pinchStart = 0; clearPreview(); }, {passive:true});
+window.GS = { goTo: i=>goTo(i), setChrome: v=>setChrome(!!v, false) };
 
 async function bytes(){ const r = await fetch('/doc'); if(!r.ok) throw new Error('file unavailable'); return await r.arrayBuffer(); }
 
@@ -62,42 +130,102 @@ async function pdf(){
         if(dest){ const idx = await pdf.getPageIndex(dest[0]); goTo(idx); } }catch(e){} };
     panel.appendChild(a); addItems(it.items, depth+1); }); };
   addItems(outline, 0);
-  // pages, lazy render
+  // pages, lazy render. Perf (v0.5): canvas cap 5 alive, stale renders
+  // cancelled, DPR cap 1.5, rootMargin 300px, text layer only current page
+  // deferred to idle, zoom = transform preview + debounced visible-only
+  // re-raster (never clear-all). Offscreen >2 pages away are destroyed.
   const holders=[];
+  const firstPage = await pdf.getPage(1);
+  const firstVp = firstPage.getViewport({scale:1, rotation});
+  const pageAspect = firstVp.height / firstVp.width;
+  function holderWidth(){ return Math.min(docEl.clientWidth-16, 900) * Math.min(zoom,2); }
   for(let i=0;i<total;i++){ const d=document.createElement('div'); d.className='pdfpage';
-    d.dataset.i=i; if(snap) d.style.scrollSnapAlign='start'; docEl.appendChild(d); holders.push(d); }
-  const rendered=new Set();
+    d.dataset.i=i; if(snap) d.style.scrollSnapAlign='start';
+    d.style.width = holderWidth()+'px'; d.style.height = (holderWidth()*pageAspect)+'px';
+    docEl.appendChild(d); holders.push(d); }
+  const rendered = new Map(); // i -> {canvas, task, zoom, rotation, done}
+  const canvasPool = [];
+  const MAX_CANVASES = 5;
+  function destroy(i){
+    const r = rendered.get(i); if (!r) return;
+    if (r.task) { try { r.task.cancel(); } catch(e){} }
+    if (r.canvas){ r.canvas.width = 0; r.canvas.height = 0; r.canvas.remove();
+      if (canvasPool.length < MAX_CANVASES) canvasPool.push(r.canvas); }
+    holders[i].querySelectorAll('.textLayer').forEach(t=>t.remove());
+    rendered.delete(i);
+  }
+  function evict(keep){
+    for (const i of [...rendered.keys()])
+      if (i !== keep && Math.abs(i - cur) > 2) destroy(i);
+    while (rendered.size >= MAX_CANVASES){
+      let far = -1, farDist = -1;
+      for (const i of rendered.keys()) if (i !== keep && Math.abs(i-cur) > farDist){ far = i; farDist = Math.abs(i-cur); }
+      if (far < 0) break; destroy(far);
+    }
+  }
   async function render(i){
-    if(rendered.has(i)) return; rendered.add(i);
-    const page = await pdf.getPage(i+1);
-    const base = page.getViewport({scale:1, rotation});
-    const w = Math.min(docEl.clientWidth-16, 900) * Math.min(zoom,2);
-    const scale = w / base.width;
-    const vp = page.getViewport({scale, rotation});
-    const dpr = Math.min(devicePixelRatio||1, 2);
-    const holder = holders[i];
-    holder.style.width = vp.width+'px'; holder.style.height = vp.height+'px';
-    const canvas=document.createElement('canvas');
-    canvas.width=vp.width*dpr; canvas.height=vp.height*dpr;
-    holder.appendChild(canvas);
-    await page.render({canvasContext:canvas.getContext('2d'), viewport:vp,
-      transform: dpr!==1 ? [dpr,0,0,dpr,0,0] : null}).promise;
-    try{ const tl=document.createElement('div'); tl.className='textLayer'; holder.appendChild(tl);
-      const tc = await page.getTextContent();
-      const layer = new pdfjs.TextLayer({textContentSource:tc, container:tl, viewport:vp});
-      await layer.render();
-    }catch(e){/* text layer optional */}
+    const existing = rendered.get(i);
+    if (existing && existing.zoom === zoom && existing.rotation === rotation) return;
+    if (existing) destroy(i);
+    evict(i);
+    const entry = {canvas:null, task:null, zoom, rotation, done:false};
+    rendered.set(i, entry);
+    try {
+      const page = await pdf.getPage(i+1);
+      if (rendered.get(i) !== entry) return; // superseded while loading
+      const base = page.getViewport({scale:1, rotation});
+      const scale = holderWidth() / base.width;
+      const vp = page.getViewport({scale, rotation});
+      const dpr = Math.min(devicePixelRatio||1, 1.5);
+      const holder = holders[i];
+      holder.style.width = vp.width+'px'; holder.style.height = vp.height+'px';
+      const canvas = canvasPool.pop() || document.createElement('canvas');
+      canvas.width = Math.floor(vp.width*dpr); canvas.height = Math.floor(vp.height*dpr);
+      entry.canvas = canvas; holder.appendChild(canvas);
+      entry.task = page.render({canvasContext:canvas.getContext('2d'), viewport:vp,
+        transform: dpr!==1 ? [dpr,0,0,dpr,0,0] : null});
+      await entry.task.promise;
+      entry.done = true;
+      // text layer: current page only, deferred to idle
+      const idle = window.requestIdleCallback || (cb=>setTimeout(cb, 300));
+      idle(async ()=>{
+        if (i !== cur || rendered.get(i) !== entry) return;
+        try{ const tl=document.createElement('div'); tl.className='textLayer';
+          holders[i].appendChild(tl);
+          const tc = await page.getTextContent();
+          const layer = new pdfjs.TextLayer({textContentSource:tc, container:tl, viewport:vp});
+          await layer.render();
+        }catch(e){/* text layer optional */}
+      });
+    } catch(e){
+      if (e && e.name === 'RenderingCancelledException') return;
+      if (rendered.get(i) === entry) rendered.delete(i);
+    }
   }
   const io = new IntersectionObserver(es=>{ es.forEach(en=>{
     const i=parseInt(en.target.dataset.i);
     if(en.isIntersecting){ render(i); if(Math.abs(i-cur)<=1 || en.intersectionRatio>.5) setPage(i,total); }
-  }); }, {rootMargin:'600px'});
+    else if (Math.abs(i-cur) > 2) destroy(i);
+  }); }, {rootMargin:'300px'});
   holders.forEach(h=>io.observe(h));
   goTo = i=>{ i=Math.max(0,Math.min(total-1,i)); setPage(i,total);
     holders[i].scrollIntoView({behavior:'instant', block:'start'}); render(i); };
-  applyZoom = ()=>{ rendered.clear(); holders.forEach(h=>h.innerHTML='');
-    holders.forEach((h,i)=>{ const r=h.getBoundingClientRect();
-      if(r.bottom>-600 && r.top<innerHeight+600) render(i); }); goTo(cur); };
+  let zoomTimer;
+  applyZoom = ()=>{
+    clearPreview();
+    // resize placeholders immediately (layout), re-raster visible only, debounced
+    holders.forEach(h=>{ if (!rendered.has(parseInt(h.dataset.i))){
+      h.style.width = holderWidth()+'px'; h.style.height = (holderWidth()*pageAspect)+'px'; }});
+    clearTimeout(zoomTimer);
+    zoomTimer = setTimeout(()=>{
+      const visible = [];
+      holders.forEach((h,i)=>{ const r=h.getBoundingClientRect();
+        if (r.bottom > -300 && r.top < innerHeight + 300) visible.push(i);
+        else if (rendered.has(i)) destroy(i); }); // stale zoom offscreen: drop, lazy later
+      visible.forEach(i=>render(i));
+      if (!visible.includes(cur)) render(cur);
+    }, 180);
+  };
   // search
   let hits=[], hitIdx=-1;
   async function search(){
@@ -118,9 +246,10 @@ async function pdf(){
   if(startPos>0) setTimeout(()=>goTo(startPos), 60); else render(0);
 }
 
-async function docx(){
+async function openDocx(){
   const data = await bytes(); msg.style.display='none';
-  await docx.renderAsync(data, docEl, null,
+  if (!window.docx || !window.docx.renderAsync) throw new Error('docx engine unavailable');
+  await window.docx.renderAsync(data, docEl, null,
     {breakPages:true, renderHeaders:true, renderFooters:true, ignoreWidth:false, ignoreHeight:false, useBase64URL:true});
   const pages = docEl.querySelectorAll('section.docx');
   total = Math.max(1, pages.length);
@@ -134,7 +263,7 @@ async function docx(){
   wireTextSearch();
 }
 
-async function xlsx(){
+async function openXlsx(){
   const data = await bytes(); msg.style.display='none';
   const wb = XLSX.read(data, {type:'array', cellStyles:true});
   total = wb.SheetNames.length;
@@ -157,7 +286,7 @@ async function xlsx(){
   wireTextSearch();
 }
 
-async function pptx(){
+async function openPptx(){
   const data = await bytes(); msg.style.display='none';
   const {PptxViewer} = await import('./pptx-renderer.browser.es.js');
   const viewer = new PptxViewer(docEl, {fitMode:'contain', lazyMedia:true, lazySlides:true,
@@ -195,9 +324,9 @@ function wireTextSearch(){
 
 (async()=>{ try{
   if(type==='PDF') await pdf();
-  else if(type==='DOCX') await docx();
-  else if(type==='XLSX') await xlsx();
-  else if(type==='PPTX') await pptx();
+  else if(type==='DOCX') await openDocx();
+  else if(type==='XLSX') await openXlsx();
+  else if(type==='PPTX') await openPptx();
   else fail(new Error('unsupported type '+type));
   emit({kind:'ready', total});
 }catch(e){ fail(e); } })();

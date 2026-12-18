@@ -30,17 +30,19 @@ fun mimeOf(type: String): String = when (type) {
     "MD" -> "text/markdown"; else -> "text/plain"
 }
 
+data class Group(val id: Long, val label: String, val coverUri: String, val created: Long, val count: Int)
+
 data class Bookmark(val id: Long, val uri: String, val title: String, val label: String,
     val position: String, val created: Long)
 
-class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 2) {
+class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE docs(uri TEXT PRIMARY KEY, name TEXT, ext TEXT, type TEXT,
             size INTEGER, mtime INTEGER, treeUri TEXT, title TEXT DEFAULT '', author TEXT DEFAULT '',
             coverPath TEXT DEFAULT '', lastOpened INTEGER DEFAULT 0, progress TEXT DEFAULT '')""")
         db.execSQL("CREATE INDEX idx_docs_type ON docs(type)")
         db.execSQL("CREATE INDEX idx_docs_opened ON docs(lastOpened DESC)")
-        createV2(db)
+        createV2(db); createV3(db)
     }
     private fun createV2(db: SQLiteDatabase) {
         try { db.execSQL("ALTER TABLE docs ADD COLUMN inLibrary INTEGER DEFAULT 0") } catch (t: Throwable) {}
@@ -48,7 +50,16 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 2) {
             uri TEXT, title TEXT, label TEXT, position TEXT, created INTEGER)""")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_bm_uri ON bookmarks(uri)")
     }
-    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) { if (o < 2) createV2(db) }
+    private fun createV3(db: SQLiteDatabase) {
+        // v0.5 Library groups: cover = first book added (cover_doc_id holds its uri,
+        // the docs PK); group_books.added_order preserves that order.
+        db.execSQL("""CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            label TEXT, cover_doc_id TEXT DEFAULT '', created INTEGER)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS group_books(group_id INTEGER, doc_id TEXT,
+            added_order INTEGER, PRIMARY KEY(group_id, doc_id))""")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_gb_doc ON group_books(doc_id)")
+    }
+    override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) { if (o < 2) createV2(db); if (o < 3) createV3(db) }
 
     fun upsert(d: Doc) {
         val old = get(d.uri)
@@ -102,6 +113,69 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 2) {
     fun setMeta(uri: String, title: String, author: String, coverPath: String) {
         writableDatabase.execSQL("UPDATE docs SET title=?, author=?, coverPath=? WHERE uri=?",
             arrayOf(title, author, coverPath, uri))
+    }
+    fun groups(): List<Group> {
+        val out = mutableListOf<Group>()
+        readableDatabase.rawQuery(
+            "SELECT g.id,g.label,g.cover_doc_id,g.created,(SELECT COUNT(*) FROM group_books gb JOIN docs d ON d.uri=gb.doc_id WHERE gb.group_id=g.id) FROM groups g ORDER BY g.label COLLATE NOCASE ASC", null).use { c ->
+            while (c.moveToNext()) out.add(Group(c.getLong(0), c.getString(1) ?: "", c.getString(2) ?: "", c.getLong(3), c.getInt(4)))
+        }
+        return out
+    }
+    fun createGroup(label: String, firstUri: String? = null): Long {
+        val v = ContentValues().apply { put("label", label.trim().ifBlank { "Untitled group" })
+            put("cover_doc_id", firstUri ?: ""); put("created", System.currentTimeMillis()) }
+        val id = writableDatabase.insert("groups", null, v)
+        if (id > 0 && firstUri != null) addToGroup(id, firstUri)
+        return id
+    }
+    fun renameGroup(id: Long, label: String) {
+        writableDatabase.execSQL("UPDATE groups SET label=? WHERE id=?",
+            arrayOf(label.trim().ifBlank { "Untitled group" }, id))
+    }
+    fun deleteGroup(id: Long) {
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.delete("group_books", "group_id=?", arrayOf(id.toString()))
+            writableDatabase.delete("groups", "id=?", arrayOf(id.toString()))
+            writableDatabase.setTransactionSuccessful()
+        } finally { writableDatabase.endTransaction() }
+    }
+    fun addToGroup(groupId: Long, uri: String) {
+        setInLibrary(uri)
+        val next = readableDatabase.rawQuery(
+            "SELECT COALESCE(MAX(added_order),0)+1 FROM group_books WHERE group_id=?",
+            arrayOf(groupId.toString())).use { if (it.moveToFirst()) it.getLong(0) else 1L }
+        val v = ContentValues().apply { put("group_id", groupId); put("doc_id", uri); put("added_order", next) }
+        writableDatabase.insertWithOnConflict("group_books", null, v, SQLiteDatabase.CONFLICT_IGNORE)
+        // cover stays the first book ever added; only fill when empty
+        writableDatabase.execSQL(
+            "UPDATE groups SET cover_doc_id=? WHERE id=? AND (cover_doc_id='' OR cover_doc_id IS NULL)",
+            arrayOf(uri, groupId))
+    }
+    fun removeFromGroup(groupId: Long, uri: String) {
+        writableDatabase.delete("group_books", "group_id=? AND doc_id=?", arrayOf(groupId.toString(), uri))
+        // if the cover book left, cover falls to the next-earliest remaining book
+        writableDatabase.execSQL(
+            """UPDATE groups SET cover_doc_id=COALESCE((SELECT doc_id FROM group_books
+               WHERE group_id=? ORDER BY added_order ASC LIMIT 1),'')
+               WHERE id=? AND cover_doc_id=?""", arrayOf(groupId, groupId, uri))
+    }
+    fun groupDocs(groupId: Long): List<Doc> {
+        val uris = mutableListOf<String>()
+        readableDatabase.rawQuery(
+            "SELECT doc_id FROM group_books WHERE group_id=? ORDER BY added_order ASC",
+            arrayOf(groupId.toString())).use { c -> while (c.moveToNext()) uris.add(c.getString(0)) }
+        return uris.mapNotNull { get(it) }
+    }
+    fun removeFromLibrary(uri: String) {
+        writableDatabase.execSQL("UPDATE docs SET inLibrary=0 WHERE uri=?", arrayOf(uri))
+        // EPUBs are in Library by type, so also drop group memberships; the doc
+        // row itself (progress/bookmarks) is kept. Cover fix-up per group:
+        val gids = mutableListOf<Long>()
+        readableDatabase.rawQuery("SELECT group_id FROM group_books WHERE doc_id=?", arrayOf(uri))
+            .use { c -> while (c.moveToNext()) gids.add(c.getLong(0)) }
+        gids.forEach { removeFromGroup(it, uri) }
     }
     fun pruneTree(treeUri: String, seen: Set<String>) { // treeUri='allfiles' prunes whole-storage scan set
         val existing = query("treeUri=?", arrayOf(treeUri), null).map { it.uri }

@@ -36,12 +36,17 @@ fun zipPreflight(file: File): String? = try {
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun WebDocReader(db: Db, doc: Doc, file: File, jumpTo: Int?, onPosition: (String) -> Unit) {
+fun WebDocReader(db: Db, doc: Doc, file: File, jumpTo: Int?, chromeVisible: Boolean = true,
+                 onChrome: (Boolean) -> Unit = {}, onPosition: (String) -> Unit) {
     val ctx = LocalContext.current
     var webView by remember { mutableStateOf<WebView?>(null) }
     val startPos = doc.progress.substringBefore("/").toIntOrNull() ?: 0
     LaunchedEffect(jumpTo) {
         if (jumpTo != null) webView?.evaluateJavascript("window.GS && GS.goTo($jumpTo)", null)
+    }
+    // Kotlin top bar and JS bottom bar hide/show together
+    LaunchedEffect(chromeVisible) {
+        webView?.evaluateJavascript("window.GS && GS.setChrome($chromeVisible)", null)
     }
     DisposableEffect(Unit) {
         onDispose {
@@ -57,7 +62,8 @@ fun WebDocReader(db: Db, doc: Doc, file: File, jumpTo: Int?, onPosition: (String
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.blockNetworkLoads = true
-            settings.builtInZoomControls = true
+            settings.builtInZoomControls = false // JS pinch transform-preview owns zoom (viewer.js)
+            settings.setSupportZoom(false)
             settings.displayZoomControls = false
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
@@ -65,7 +71,9 @@ fun WebDocReader(db: Db, doc: Doc, file: File, jumpTo: Int?, onPosition: (String
                 @JavascriptInterface fun event(json: String) {
                     try {
                         val o = JSONObject(json)
-                        if (o.optString("kind") == "position") {
+                        if (o.optString("kind") == "chrome") {
+                            onChrome(o.optBoolean("visible", true))
+                        } else if (o.optString("kind") == "position") {
                             val pos = o.optString("pos")
                             if (pos.length <= 24 && pos.matches(Regex("[0-9]+(/[0-9]+)?"))) { db.setProgress(doc.uri, pos); onPosition(pos) }
                         }

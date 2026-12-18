@@ -1,8 +1,8 @@
 package com.grimm.gryshelf
 
-// LibreOffice spike: DOCX/XLSX/PPTX via OpenPane (LibreOfficeKit) in :office
-// process, killed on close so native heap returns to system. Temporary
-// monitor overlay + log. Fallback WebView reader stays in main process.
+// LibreOffice primary (v0.5): DOCX/XLSX/PPTX via OpenPane (LibreOfficeKit)
+// in :office process, killed on close so native heap returns to system.
+// Monitor overlay + log kept. Fallback WebView reader stays in main process.
 import android.app.Activity
 import android.os.Bundle
 import android.os.Process
@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -44,22 +45,33 @@ class OfficeActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
                 background = T.bg, surface = T.s1, onSurface = T.text,
-                primary = T.accent, onPrimary = T.onAccent)) {
+                primary = T.text, onPrimary = T.bg)) {
                 var showLog by remember { mutableStateOf(false) }
                 var logText by remember { mutableStateOf("") }
+                var msg by remember { mutableStateOf("") }
+                // chrome auto-hide 1.2s (top+bottom together); handle recovers it.
+                // Scroll/center-tap hide is not exposed by OfficePreview, so the
+                // timer + handle are the office chrome path (WebView has all three).
+                var chromeVisible by remember { mutableStateOf(true) }
+                var chromeTick by remember { mutableStateOf(0) }
+                LaunchedEffect(chromeVisible, chromeTick, showLog) {
+                    if (chromeVisible && !showLog) { kotlinx.coroutines.delay(1200); chromeVisible = false }
+                }
                 BackHandler { closeOffice() }
-                Column(Modifier.fillMaxSize().background(T.bg).padding(8.dp)) {
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Box(Modifier.fillMaxSize().background(T.bg)) {
+                Column(Modifier.fillMaxSize().padding(8.dp)) {
+                    if (chromeVisible) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         IconBtn(GIcon.Back, "Back") { closeOffice() }
                         Column(Modifier.weight(1f)) {
                             Txt(title, 14, Paper, bold = true, maxLines = 1)
-                            Txt("LibreOffice spike · temporary monitor on", 10, Dim)
+                            Txt("LibreOffice · monitor on", 10, Dim)
                         }
                         Btn(if (showLog) "Hide log" else "Monitor") {
-                            showLog = !showLog
+                            showLog = !showLog; chromeTick++
                             if (showLog) logText = SpikeMonitor.read(this@OfficeActivity)
                         }
                     }
+                    if (msg.isNotBlank() && chromeVisible) Txt(msg, 12, T.text2)
                     if (showLog) {
                         Column(Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState())
                             .background(T.s1).padding(8.dp)) {
@@ -68,13 +80,17 @@ class OfficeActivity : ComponentActivity() {
                         Row {
                             Btn("Refresh") { logText = SpikeMonitor.read(this@OfficeActivity) }
                             Spacer(Modifier.width(8.dp))
-                            Btn("Export log") {
-                                try {
-                                    val out = File(getExternalFilesDir(null), "spike-monitor-export.log")
-                                    out.writeText(SpikeMonitor.read(this@OfficeActivity))
-                                    SpikeMonitor.log(this@OfficeActivity, "monitor", "exported to ${out.absolutePath}")
-                                    logText = SpikeMonitor.read(this@OfficeActivity)
-                                } catch (t: Throwable) { SpikeMonitor.log(this@OfficeActivity, "monitor", "export failed $t") }
+                            Btn("Export to Downloads") {
+                                val where = SpikeMonitor.exportToDownloads(this@OfficeActivity)
+                                msg = if (where != null) "Saved to $where" else "Export failed, see log"
+                                logText = SpikeMonitor.read(this@OfficeActivity)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Btn("Share log") {
+                                val intent = SpikeMonitor.shareIntent(this@OfficeActivity)
+                                if (intent != null) startActivity(
+                                    android.content.Intent.createChooser(intent, "Share monitor log"))
+                                else msg = "Share failed, see log"
                             }
                             Spacer(Modifier.width(8.dp))
                             Btn("Clear") { SpikeMonitor.clear(this@OfficeActivity); logText = "" }
@@ -98,17 +114,25 @@ class OfficeActivity : ComponentActivity() {
                                 SpikeMonitor.log(this@OfficeActivity, "office",
                                     "pos=$pos sheet=${nav.sheetName} zoom=${nav.zoomPercent}% openMs=${System.currentTimeMillis() - startedAt}")
                             }
-                            Row(Modifier.fillMaxWidth().padding(6.dp),
+                            if (chromeVisible) Row(Modifier.fillMaxWidth().padding(6.dp),
                                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                Btn("Prev") { nav.goTo(nav.index - 1) }
+                                Btn("Prev") { chromeTick++; nav.goTo(nav.index - 1) }
                                 Spacer(Modifier.width(8.dp))
                                 Txt("${nav.index + 1} / ${nav.count}" + (nav.sheetName?.let { " · $it" } ?: ""), 12, Dim)
                                 Spacer(Modifier.width(8.dp))
-                                Btn("Next") { nav.goTo(nav.index + 1) }
+                                Btn("Next") { chromeTick++; nav.goTo(nav.index + 1) }
                                 Spacer(Modifier.weight(1f))
-                                Btn("Zoom ${nav.zoomPercent}%") { nav.resetZoom() }
+                                Btn("Zoom ${nav.zoomPercent}%") { chromeTick++; nav.resetZoom() }
                             }
                         })
+                }
+                if (!chromeVisible) Box(Modifier.align(androidx.compose.ui.Alignment.TopCenter)
+                    .width(72.dp).height(24.dp)
+                    .clickable { chromeVisible = true; chromeTick++ },
+                    contentAlignment = androidx.compose.ui.Alignment.Center) {
+                    Box(Modifier.width(36.dp).height(4.dp)
+                        .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
+                }
                 }
             }
         }

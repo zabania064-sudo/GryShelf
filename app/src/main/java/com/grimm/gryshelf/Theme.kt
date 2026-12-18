@@ -2,6 +2,7 @@ package com.grimm.gryshelf
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -28,8 +29,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// Palette D Director-picked from rendered mockup 2026-12-19: ink/slate/amber/paper-white
-// split-complementary slate(~212) vs amber(~36), 70/20/7/3, contrast text/bg 16.37 accent/bg 8.69.
+// Palette D round 2 (Director 2026-12-19): ink bg w/ slate top-depth gradient,
+// layered S1/S2 surfaces + hairline slate borders, serif display titles,
+// small-caps section labels. Amber disciplined to <=3% of pixels: progress
+// fill + active nav dot + selection ring ONLY. Everything else slate/paper.
 object T {
     val bg = Color(0xFF101216); val s1 = Color(0xFF1C2129); val s2 = Color(0xFF232B36)
     val s3 = Color(0xFF2B3542); val s4 = Color(0xFF46586E)
@@ -44,6 +47,19 @@ object T {
 val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
 val Panel get() = T.s2; val Line get() = T.outline
 
+@Composable fun SerifTxt(s: String, size: Int = 20, color: Color = T.text, modifier: Modifier = Modifier, maxLines: Int = 1) {
+    androidx.compose.foundation.text.BasicText(s, modifier, maxLines = maxLines,
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        style = androidx.compose.ui.text.TextStyle(color = color, fontSize = size.sp,
+            lineHeight = (size * 1.25).sp, fontWeight = FontWeight.SemiBold,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Serif))
+}
+@Composable fun SectionLabel(s: String) {
+    // small-caps effect: uppercase + letter spacing, slate, never amber
+    androidx.compose.foundation.text.BasicText(s.uppercase(),
+        style = androidx.compose.ui.text.TextStyle(color = T.icon, fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold, letterSpacing = 2.2.sp))
+}
 @Composable fun pressScale(): Pair<MutableInteractionSource, Float> {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
@@ -53,11 +69,15 @@ val Panel get() = T.s2; val Line get() = T.outline
 @Composable fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
     val (src, scale) = pressScale()
     Box(Modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(999.dp)).background(if (selected) T.accentDim else T.s3)
+        .clip(RoundedCornerShape(999.dp)).background(if (selected) T.s4 else T.s1)
+        .border(1.dp, if (selected) T.outlineStrong else T.outline, RoundedCornerShape(999.dp))
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Tab; this.selected = selected }
         .padding(horizontal = 16.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
-        Txt(label, 13, if (selected) T.accent else T.text2, bold = selected)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (selected) { Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp)).background(T.accent)); Spacer(Modifier.width(7.dp)) }
+            Txt(label, 13, if (selected) T.text else T.text2, bold = selected)
+        }
     }
 }
 
