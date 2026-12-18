@@ -147,7 +147,7 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             error.isNotBlank() -> Txt(error, 14, Dim)
             file == null -> Txt("Opening...", 14, Dim)
             else -> key(jumpKey, doc.type) { when (doc.type) {
-                "DOCX", "XLSX", "PPTX" -> OfficeSpikeLauncher(db, doc, file!!) { position = it }
+                "DOCX", "XLSX", "PPTX" -> OfficeSpikeLauncher(db, doc.copy(progress = position), file!!, jumpTo) { position = it }
                 "PDF" ->
                     WebDocReader(db, doc.copy(progress = position), file!!, jumpTo) { position = it }
                 "EPUB" -> EpubReader(db, doc.copy(progress = position), file!!) { position = it }
@@ -535,7 +535,7 @@ fun TextReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) 
 
 // LibreOffice spike launcher: OpenPane in :office process; WebView fallback retained.
 @Composable
-fun OfficeSpikeLauncher(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit) {
+fun OfficeSpikeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null, onPosition: (String) -> Unit) {
     val ctx = LocalContext.current
     var launched by remember { mutableStateOf(false) }
     var fallback by remember { mutableStateOf(false) }
@@ -543,25 +543,25 @@ fun OfficeSpikeLauncher(db: Db, doc: Doc, file: File, onPosition: (String) -> Un
     var logText by remember { mutableStateOf("") }
     LaunchedEffect(launched) {
         if (launched) { kotlinx.coroutines.delay(3000)
-            try { val pos = File(ctx.filesDir, "office-progress.txt").readText().trim()
-                if (pos.isNotBlank()) { db.setProgress(doc.uri, pos); onPosition(pos) } } catch (_: Throwable) {} }
+            try { val lines = File(ctx.filesDir, "office-progress.txt").readText().trim().lines()
+                if (lines.size >= 2 && lines[0] == doc.uri && lines[1].matches(Regex("\\d+(/\\d+)?"))) { db.setProgress(doc.uri, lines[1]); onPosition(lines[1]) } } catch (_: Throwable) {} }
     }
     if (fallback) {
-        WebDocReader(db, doc, file, null, onPosition); return
+        WebDocReader(db, doc, file, jumpTo, onPosition); return
     }
     Column(Modifier.fillMaxSize()) {
         Txt("LibreOffice engine (spike). Monitor logs PSS, CPU, network attempts (OS-blocked, no INTERNET permission).", 12, Dim)
         Spacer(Modifier.height(8.dp))
         Row {
-            Btn("Open with LibreOffice", fill = true) {
+            Btn("LibreOffice", fill = true) {
                 SpikeMonitor.log(ctx, "main", "launch office ${doc.displayTitle}")
                 SpikeMonitor.sample(ctx, "main-pre-launch")
                 val i = Intent(ctx, OfficeActivity::class.java)
-                    .putExtra("file", file.absolutePath).putExtra("title", doc.displayTitle)
+                    .putExtra("file", file.absolutePath).putExtra("title", doc.displayTitle).putExtra("uri", doc.uri).putExtra("startPos", jumpTo ?: (doc.progress.substringBefore("/").toIntOrNull() ?: 0))
                 ctx.startActivity(i); launched = true
             }
             Spacer(Modifier.width(8.dp))
-            Btn("WebView fallback") { fallback = true }
+            Btn("Fallback") { fallback = true }
         }
         Spacer(Modifier.height(8.dp))
         Row {
@@ -571,8 +571,8 @@ fun OfficeSpikeLauncher(db: Db, doc: Doc, file: File, onPosition: (String) -> Un
             Spacer(Modifier.width(8.dp))
             Btn("Refresh progress") {
                 try {
-                    val pos = File(ctx.filesDir, "office-progress.txt").readText().trim()
-                    if (pos.isNotBlank()) { db.setProgress(doc.uri, pos); onPosition(pos) }
+                    val lines = File(ctx.filesDir, "office-progress.txt").readText().trim().lines()
+                    if (lines.size >= 2 && lines[0] == doc.uri && lines[1].matches(Regex("\\d+(/\\d+)?"))) { db.setProgress(doc.uri, lines[1]); onPosition(lines[1]) }
                 } catch (_: Throwable) {}
                 logText = SpikeMonitor.read(ctx)
             }

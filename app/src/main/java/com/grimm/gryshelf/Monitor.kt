@@ -60,7 +60,7 @@ object SpikeMonitor {
                 if (pss > 700) log(app, "SPIKE", "PSS=${pss}MB exceeds 700MB kill criteria")
                 else if (lastPss > 0 && pss - lastPss > 150) log(app, "SPIKE", "PSS jumped ${lastPss}->${pss}MB in 2s")
                 if (net >= 0 && lastNet >= 0 && net != lastNet) log(app, "SPIKE", "NETWORK bytes changed $lastNet->$net (should be impossible, no INTERNET perm)")
-                if (sock > 0) log(app, "SPIKE", "open sockets=$sock (network attempt evidence, OS-blocked)")
+                // sockets count is netns-wide, informational only; TrafficStats UID delta is network evidence
                 if (cpu - lastCpu > 1800) log(app, "SPIKE", "CPU saturated ${cpu - lastCpu}ms/2s")
                 log(app, "sample", "PSS=${pss}MB peak=${peak}MB cpuDelta=${cpu - lastCpu}ms net=$net sockets=$sock")
                 lastPss = pss; lastNet = net; lastCpu = cpu

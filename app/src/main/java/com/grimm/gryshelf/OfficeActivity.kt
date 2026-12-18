@@ -29,12 +29,17 @@ class OfficeActivity : ComponentActivity() {
         startedAt = System.currentTimeMillis()
         val path = intent.getStringExtra("file") ?: run { finish(); return }
         val title = intent.getStringExtra("title") ?: File(path).name
+        val docUri = intent.getStringExtra("uri") ?: ""
+        val startPos = intent.getIntExtra("startPos", 0)
         val file = File(path)
         SpikeMonitor.log(this, "office", "open $title size=${file.length()} ext=${file.extension}")
         SpikeMonitor.sample(this, "office-open")
         SpikeMonitor.startWatch(this)
-        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
             SpikeMonitor.log(applicationContext, "CRASH", "${e.javaClass.name}: ${e.message}")
+            SpikeMonitor.stopWatch()
+            prevHandler?.uncaughtException(t, e) ?: Process.killProcess(Process.myPid())
         }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
@@ -83,9 +88,13 @@ class OfficeActivity : ComponentActivity() {
                             secondaryContent = T.text2, accent = T.accent, divider = T.s2),
                         bottomBar = { nav ->
                             // progress bridge: persist position for main process
+                            var restored by remember { mutableStateOf(false) }
+                            LaunchedEffect(nav.count) {
+                                if (!restored && startPos > 0 && nav.count > startPos) { nav.goTo(startPos); restored = true }
+                            }
                             LaunchedEffect(nav.index, nav.count) {
                                 val pos = if (nav.count > 0) "${nav.index}/${nav.count}" else "${nav.index}"
-                                try { File(filesDir, "office-progress.txt").writeText(pos) } catch (_: Throwable) {}
+                                try { File(filesDir, "office-progress.txt").writeText(docUri + "\n" + pos) } catch (_: Throwable) {}
                                 SpikeMonitor.log(this@OfficeActivity, "office",
                                     "pos=$pos sheet=${nav.sheetName} zoom=${nav.zoomPercent}% openMs=${System.currentTimeMillis() - startedAt}")
                             }

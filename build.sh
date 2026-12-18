@@ -68,13 +68,7 @@ rm -rf "$W/nostage"; mkdir -p "$W/nostage/lib/arm64-v8a"
 cp "$SO" "$W/nostage/lib/arm64-v8a/libgryshelf_core.so"
 for d in "$W"/aars/*/; do
   if [ -d "$d/jni/arm64-v8a" ]; then cp "$d"/jni/arm64-v8a/*.so "$W/nostage/lib/arm64-v8a/" 2>/dev/null || true; fi
-  if [ -d "$d/assets" ] && [ -n "$(ls -A "$d/assets" 2>/dev/null)" ]; then
-    if [ "$(basename "$d")" = "openpane-runtime-0.1.8" ]; then
-      # OpenPane expects runtime tree at assets/unpack/*
-      rm -rf "$W/unpackstage"; mkdir -p "$W/unpackstage/assets/unpack"; cp -r "$d/assets/." "$W/unpackstage/assets/unpack/"
-      (cd "$W/unpackstage" && zip -q -r "$W/unsigned.apk" assets) || exit 1
-    else (cd "$d" && zip -q -r "$W/unsigned.apk" assets) || true; fi
-  fi
+  if [ -d "$d/assets" ] && [ -n "$(ls -A "$d/assets" 2>/dev/null)" ]; then (cd "$d" && zip -q -r "$W/unsigned.apk" assets) || true; fi
   # META-INF/services (coroutines dispatcher factory etc)
   if [ -d "$d/META-INF/services" ]; then (cd "$d" && zip -q -r "$W/unsigned.apk" META-INF/services) || true; fi
 done
