@@ -1,0 +1,5 @@
+PdfBox-Android 2.0.27.0 (com.tom-roush:pdfbox-android), Apache License 2.0.
+Based on Apache PDFBox 2.0.27 (Apache-2.0), FontBox, PaDaF, Adobe Glyph List.
+Source: https://github.com/TomRoush/PdfBox-Android
+BouncyCastle transitive deps intentionally not bundled (size); encrypted-PDF
+operations are unavailable and reported as an error in-app.

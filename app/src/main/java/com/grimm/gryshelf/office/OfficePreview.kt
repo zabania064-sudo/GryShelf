@@ -1,0 +1,1244 @@
+package com.grimm.gryshelf.office
+// Forked 2026-12-19 from OpenPane v0.1.8 preview (Apache-2.0, see libs/openpane-0.1.8/LICENSE)
+// for GryShelf editing: callbacks, tap-to-cursor, repaint invalidation, cursor/cell overlays.
+// Upstream: https://github.com/zabania064-sudo/OpenPane (parent JackCaow/OpenPane)
+
+import android.content.Context
+import android.content.res.AssetManager
+import android.graphics.Bitmap
+import android.util.Xml
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.io.DataInputStream
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import kotlin.math.ceil
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sign
+import kotlin.math.sqrt
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import org.libreoffice.kit.Document
+import org.libreoffice.kit.LibreOfficeKit
+import org.libreoffice.kit.Office
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserException
+
+enum class OfficeFormat(val extension: String) {
+    WORD("docx"),
+    WORKBOOK("xlsx"),
+    SLIDES("pptx"),
+    PDF("pdf");
+
+    internal val isContinuous: Boolean get() = this == WORD || this == PDF
+
+    companion object {
+        fun fromFilename(name: String): OfficeFormat? {
+            val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            return entries.firstOrNull { it.extension == extension }
+        }
+    }
+}
+
+internal object OfficeRenderer {
+    // LOK's Android bootstrap expects all calls for this engine on the same thread.
+    val dispatcher = Executors.newSingleThreadExecutor { Thread(it, "LibreOfficePreview") }.asCoroutineDispatcher()
+    private val scope = kotlinx.coroutines.CoroutineScope(dispatcher)
+    fun post(block: () -> Unit) { scope.launch { try { block() } catch (_: Throwable) {} } }
+    private var engine: Office? = null
+
+    fun open(context: Context, file: File, format: OfficeFormat): OfficeDocument {
+        check(file.isFile && file.length() in 1..MAX_DOCUMENT_BYTES) { "Office file is empty or too large" }
+        val office = engine ?: run {
+            val data = context.getDir("office-preview", Context.MODE_PRIVATE)
+            copyAssets(context.assets, "unpack", data)
+            LibreOfficeKit.start(context, data).also { engine = it }
+        }
+        // Load a private copy with a known suffix for the native import filter.
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "office-preview-").toFile()
+        var opened: Document? = null
+        try {
+            val source = file.copyTo(File(directory, "preview.${format.extension}"))
+            val isPdf = format == OfficeFormat.PDF
+            val hidden = if (isPdf) {
+                val header = ByteArray(minOf(source.length(), 1024L).toInt())
+                DataInputStream(source.inputStream()).use { it.readFully(header) }
+                check(header.toString(Charsets.ISO_8859_1).contains("%PDF-")) { "Invalid PDF header" }
+                emptySet()
+            } else {
+                inspectPackage(source, format)
+            }
+            opened = checkNotNull(office.open(source.toURI().toASCIIString())) { "Office file could not be loaded" }
+            if (isPdf) check(opened.getDocumentType() == Document.TYPE_DRAWING)
+            opened.setMessageCallback { signal, payload ->
+                android.os.Handler(android.os.Looper.getMainLooper()).post { EditBus.onCallback(signal, payload) }
+            }
+            opened.initializeForRendering()
+            val parts = when (format) {
+                OfficeFormat.WORD -> listOf(OfficePart(0, ""))
+                OfficeFormat.SLIDES, OfficeFormat.PDF ->
+                    List(opened.getParts().also { check(it in 1..10_000) }) { OfficePart(it, "") }
+                OfficeFormat.WORKBOOK -> {
+                    List(opened.getParts().also { check(it in 1..10_000) }) { index ->
+                        OfficePart(index, checkNotNull(opened.getPartName(index)))
+                    }.filterNot { it.name in hidden }.also { check(it.isNotEmpty()) }
+                }
+            }
+            val wordPages = if (format == OfficeFormat.WORD) readWordPages(opened.getPartPageRectangles())
+                else emptyList()
+            return OfficeDocument(opened, directory, parts, wordPages, isPdf).also {
+                EditBus.document = it; EditBus.format = format; EditBus.docReady = true
+            }
+        } catch (error: Throwable) {
+            try {
+                opened?.destroy()
+            } finally {
+                directory.deleteRecursively()
+            }
+            throw error
+        }
+    }
+
+    private fun readWordPages(result: String?): List<IntRect> {
+        if (result.isNullOrBlank()) return emptyList()
+        val pages = result.split(';')
+        if (pages.size > 10_000) return emptyList()
+        return pages.map { rectangle ->
+            val fields = rectangle.split(',').mapNotNull { it.trim().toIntOrNull() }
+            if (fields.size != 4) return emptyList()
+            val (left, top, width, height) = fields
+            if (left < 0 || top < 0 || width <= 0 || height <= 0 ||
+                left > Int.MAX_VALUE - width || top > Int.MAX_VALUE - height) return emptyList()
+            IntRect(IntOffset(left, top), IntSize(width, height))
+        }
+    }
+
+    private fun copyAssets(assets: AssetManager, path: String, destination: File) {
+        val children = assets.list(path).orEmpty()
+        if (children.isEmpty()) {
+            destination.parentFile?.mkdirs()
+            assets.open(path).use { input -> destination.outputStream().use { input.copyTo(it) } }
+        } else {
+            destination.mkdirs()
+            for (child in children) copyAssets(assets, "$path/$child", File(destination, child))
+        }
+    }
+
+    private fun inspectPackage(source: File, format: OfficeFormat): Set<String> {
+        try {
+            return ZipFile(source).use { archive ->
+                val entries = archive.entries()
+                var expandedBytes = 0L
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    check(entry.size >= 0 && entry.size <= 256L * 1024 * 1024 - expandedBytes)
+                    expandedBytes += entry.size
+                    val path = entry.name.lowercase(Locale.ROOT)
+                    check(!path.contains("/activex/"))
+                    if (path.endsWith(".rels")) {
+                        readElements(archive, entry) { parser ->
+                            if (parser.name == "Relationship") {
+                                val kind = parser.getAttributeValue(null, "Type").orEmpty().substringAfterLast('/')
+                                check(kind !in setOf("oleObject", "control", "activeXControl", "activeXControlBinary"))
+                                // A chart's relationships may include its in-package worksheet data.
+                                check(kind != "package" || path.contains("/charts/_rels/"))
+                            }
+                        }
+                    }
+                    if (path.startsWith("xl/externallinks/") && path.endsWith(".xml")) {
+                        readElements(archive, entry) { check(it.name != "ddeLink" && it.name != "oleLink") }
+                    }
+                }
+                if (format != OfficeFormat.WORKBOOK) return@use emptySet()
+                buildSet {
+                    readElements(archive, checkNotNull(archive.getEntry("xl/workbook.xml"))) { parser ->
+                        val state = parser.getAttributeValue(null, "state")
+                        if (parser.name == "sheet" && (state == "hidden" || state == "veryHidden")) {
+                            add(checkNotNull(parser.getAttributeValue(null, "name")))
+                        }
+                    }
+                }
+            }
+        } catch (error: XmlPullParserException) {
+            throw IOException("Invalid Office package metadata", error)
+        }
+    }
+
+    private fun readElements(archive: ZipFile, entry: ZipEntry, onElement: (XmlPullParser) -> Unit) {
+        check(entry.size in 1L..2_097_152L)
+        archive.getInputStream(entry).use { input ->
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+            parser.setInput(input, null)
+            while (parser.next() != XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType == XmlPullParser.START_TAG) onElement(parser)
+            }
+        }
+    }
+}
+
+internal data class OfficePart(val nativeIndex: Int, val name: String)
+
+private data class OfficePage(val part: Int, val source: IntRect, val frame: IntRect)
+
+internal class OfficeDocument(
+    private val document: Document,
+    private val directory: File,
+    val parts: List<OfficePart>,
+    wordPages: List<IntRect>,
+    isPdf: Boolean,
+) {
+    private var currentPart = -1
+    private val cachedGrids = mutableMapOf<Int, Pair<IntRect, OfficeGridHeaders>>()
+    private val pageLayout = run {
+        val sources = if (isPdf) parts.indices.map { index ->
+            selectPart(index)
+            val width = document.getDocumentWidth()
+            val height = document.getDocumentHeight()
+            check(width in 1..Int.MAX_VALUE.toLong() && height in 1..Int.MAX_VALUE.toLong())
+            IntRect(IntOffset.Zero, IntSize(width.toInt(), height.toInt()))
+        } else wordPages
+        val width = sources.maxOfOrNull { it.width } ?: return@run emptyList()
+        val gap = 240
+        var top = 0
+        sources.mapIndexed { index, source ->
+            val size = IntSize(width, (source.height.toDouble() * width / source.width).roundToInt())
+            check(size.height <= Int.MAX_VALUE - top - gap)
+            val frame = IntRect(IntOffset(0, top), size)
+            top = frame.bottom + gap
+            OfficePage(if (isPdf) index else 0, source, frame)
+        }
+    }
+    private val layoutSize = pageLayout.lastOrNull()?.let { last ->
+        IntSize(pageLayout.maxOf { it.frame.width }, last.frame.bottom)
+    }
+    val pageFrames = pageLayout.map { it.frame }
+    val pageTops = pageFrames.map { it.top }
+
+    fun measure(part: Int): IntSize {
+        if (layoutSize != null) return layoutSize
+        selectPart(part)
+        return IntSize(
+            document.getDocumentWidth().coerceIn(1, Int.MAX_VALUE.toLong()).toInt(),
+            document.getDocumentHeight().coerceIn(1, Int.MAX_VALUE.toLong()).toInt(),
+        )
+    }
+
+    fun render(part: Int, tile: OfficeTile): Bitmap {
+        if (layoutSize != null) return renderPages(tile)
+        return paintPart(part, tile)
+    }
+
+    private fun paintPart(part: Int, tile: OfficeTile): Bitmap {
+        selectPart(part)
+        val width = tile.pixels.width
+        val height = tile.pixels.height
+        val buffer = ByteBuffer.allocateDirect(width * height * 4)
+        document.paintTileNative(
+            buffer, width, height, tile.origin.x, tile.origin.y, tile.twips.width, tile.twips.height,
+        )
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            it.copyPixelsFromBuffer(buffer)
+        }
+    }
+
+    private fun renderPages(tile: OfficeTile): Bitmap {
+        val result = Bitmap.createBitmap(tile.pixels.width, tile.pixels.height, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(result)
+        val area = IntRect(tile.origin, tile.twips)
+        val xScale = tile.pixels.width.toFloat() / tile.twips.width
+        val yScale = tile.pixels.height.toFloat() / tile.twips.height
+        pageLayout.forEach { page ->
+            val region = area.intersect(page.frame)
+            if (region.width <= 0 || region.height <= 0) return@forEach
+            val left = ((region.left - area.left) * xScale).roundToInt()
+            val top = ((region.top - area.top) * yScale).roundToInt()
+            val right = ((region.right - area.left) * xScale).roundToInt().coerceAtLeast(left + 1)
+            val bottom = ((region.bottom - area.top) * yScale).roundToInt().coerceAtLeast(top + 1)
+            val sourceScaleX = page.source.width.toDouble() / page.frame.width
+            val sourceScaleY = page.source.height.toDouble() / page.frame.height
+            val sourceLeft = (page.source.left + (region.left - page.frame.left) * sourceScaleX).roundToInt()
+                .coerceAtMost(page.source.right - 1)
+            val sourceTop = (page.source.top + (region.top - page.frame.top) * sourceScaleY).roundToInt()
+                .coerceAtMost(page.source.bottom - 1)
+            val sourceRight = (page.source.left + (region.right - page.frame.left) * sourceScaleX).roundToInt()
+            val sourceBottom = (page.source.top + (region.bottom - page.frame.top) * sourceScaleY).roundToInt()
+            val pageTile = OfficeTile(IntOffset(sourceLeft, sourceTop),
+                IntSize((sourceRight - sourceLeft).coerceAtLeast(1), (sourceBottom - sourceTop).coerceAtLeast(1)),
+                IntSize(right - left, bottom - top))
+            val pixels = paintPart(page.part, pageTile)
+            canvas.save()
+            canvas.clipRect(left, top, right, bottom)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            canvas.drawBitmap(pixels, left.toFloat(), top.toFloat(), null)
+            canvas.restore()
+            pixels.recycle()
+        }
+        return result
+    }
+
+    fun gridHeaders(tile: OfficeTile): OfficeGridHeaders? {
+        val cached = cachedGrids[currentPart]
+        if (cached != null && tile.origin.x >= cached.first.left && tile.origin.y >= cached.first.top &&
+            tile.origin.x + tile.twips.width <= cached.first.right &&
+            tile.origin.y + tile.twips.height <= cached.first.bottom
+        ) return cached.second
+
+        // Fetch beyond the visible rectangle so successive drag frames can reuse these boundaries.
+        val origin = IntOffset(
+            (tile.origin.x - tile.twips.width / 2).coerceAtLeast(0),
+            (tile.origin.y - tile.twips.height / 2).coerceAtLeast(0),
+        )
+        val area = IntRect(origin, tile.twips * 2)
+        val result = document.getCommandValues(
+            ".uno:ViewRowColumnHeaders?x=${origin.x}&y=${origin.y}" +
+                "&width=${area.width}&height=${area.height}",
+        ) ?: return null
+        return try {
+            val json = JSONObject(result)
+            OfficeGridHeaders(
+                readOfficeGridAxis(json.getJSONArray("columns")),
+                readOfficeGridAxis(json.getJSONArray("rows")),
+            ).also { cachedGrids[currentPart] = area to it }
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    // ---- editing (LOK thread only) ----
+    fun uno(command: String, args: String?) = document.postUnoCommand(command, args, false)
+    fun keyChar(ch: Char) {
+        when (ch) {
+            '\n', '\r' -> key(EditBus.KEY_RETURN, '\n'.code)
+            '\t' -> key(EditBus.KEY_TAB, '\t'.code)
+            else -> {
+                document.postKeyEvent(Document.KEY_EVENT_PRESS, ch.code, 0)
+                document.postKeyEvent(Document.KEY_EVENT_RELEASE, ch.code, 0)
+            }
+        }
+    }
+    fun key(keyCode: Int, charCode: Int) {
+        document.postKeyEvent(Document.KEY_EVENT_PRESS, charCode, keyCode)
+        document.postKeyEvent(Document.KEY_EVENT_RELEASE, charCode, keyCode)
+    }
+    fun pasteText(text: String) { document.paste("text/plain;charset=utf-8", text) }
+    fun selectedText(): String = document.getTextSelection("text/plain;charset=utf-8").orEmpty()
+    fun mouse(x: Int, y: Int, count: Int) {
+        document.postMouseEvent(Document.MOUSE_EVENT_BUTTON_DOWN, x, y, count, Document.MOUSE_BUTTON_LEFT, 0)
+        document.postMouseEvent(Document.MOUSE_EVENT_BUTTON_UP, x, y, count, Document.MOUSE_BUTTON_LEFT, 0)
+    }
+    fun saveAs(temp: java.io.File, formatExt: String) {
+        if (temp.exists()) temp.delete()
+        document.saveAs(temp.toURI().toASCIIString(), formatExt, null)
+    }
+    // layout (page-frame stack) coords -> document twips
+    fun layoutToDoc(point: Offset): IntOffset? {
+        if (pageLayout.isEmpty()) return IntOffset(point.x.roundToInt(), point.y.roundToInt())
+        val page = pageLayout.firstOrNull { point.y >= it.frame.top && point.y <= it.frame.bottom }
+            ?: pageLayout.minByOrNull { kotlin.math.abs(point.y - it.frame.center.y) } ?: return null
+        val sx = page.source.width.toDouble() / page.frame.width
+        val sy = page.source.height.toDouble() / page.frame.height
+        return IntOffset(
+            (page.source.left + (point.x - page.frame.left) * sx).roundToInt(),
+            (page.source.top + (point.y - page.frame.top) * sy).roundToInt(),
+        )
+    }
+    // document twips rect -> layout rect (for overlays); null if off-page
+    fun docToLayout(rect: IntRect): IntRect? {
+        if (pageLayout.isEmpty()) return rect
+        val page = pageLayout.firstOrNull {
+            rect.center.y in it.source.top..it.source.bottom || rect.top in it.source.top..it.source.bottom
+        } ?: return null
+        val sx = page.frame.width.toDouble() / page.source.width
+        val sy = page.frame.height.toDouble() / page.source.height
+        return IntRect(
+            IntOffset(
+                (page.frame.left + (rect.left - page.source.left) * sx).roundToInt(),
+                (page.frame.top + (rect.top - page.source.top) * sy).roundToInt(),
+            ),
+            IntSize((rect.width * sx).roundToInt().coerceAtLeast(2), (rect.height * sy).roundToInt().coerceAtLeast(2)),
+        )
+    }
+
+    fun close() {
+        try {
+            document.destroy()
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private fun selectPart(part: Int) {
+        if (part == currentPart) return
+        document.setPart(parts[part].nativeIndex)
+        currentPart = part
+    }
+}
+
+private const val CALC_TWIPS_PER_PIXEL = 15f
+private const val MAX_DOCUMENT_BYTES = 25L * 1024 * 1024
+
+internal data class OfficeGridHeaders(val columns: List<OfficeGridLabel>, val rows: List<OfficeGridLabel>)
+
+internal data class OfficeGridLabel(val text: String, val start: Float, val end: Float)
+
+private fun readOfficeGridAxis(axis: JSONArray): List<OfficeGridLabel> = buildList {
+    for (index in 1 until axis.length()) {
+        val item = axis.getJSONObject(index)
+        val start = axis.getJSONObject(index - 1).getInt("size") * CALC_TWIPS_PER_PIXEL
+        val end = item.getInt("size") * CALC_TWIPS_PER_PIXEL
+        if (end > start) add(OfficeGridLabel(item.getString("text"), start, end))
+    }
+}
+
+/**
+ * Renders a local DOCX, XLSX, PPTX, or PDF file with the native LibreOfficeKit engine.
+ * [bottomBar] replaces the default bottom controls after the document opens.
+ */
+@Composable
+fun OfficePreview(
+    file: File,
+    modifier: Modifier = Modifier,
+    colors: OfficePreviewColors = OfficePreviewDefaults.colors(),
+    bottomBar: (@Composable (OfficePreviewNavigation) -> Unit)? = null,
+) {
+    val format = OfficeFormat.fromFilename(file.name)
+    if (format == null) {
+        Box(modifier.background(colors.canvas), contentAlignment = Alignment.Center) {
+            Text("Unsupported document", color = colors.content)
+        }
+        return
+    }
+
+    val context = LocalContext.current.applicationContext
+    var document by remember(file, format) { mutableStateOf<OfficeDocument?>(null) }
+    var failed by remember(file, format) { mutableStateOf(false) }
+    LaunchedEffect(file, format) {
+        var opened: OfficeDocument? = null
+        try {
+            withContext(OfficeRenderer.dispatcher) { opened = OfficeRenderer.open(context, file, format) }
+            document = opened
+            awaitCancellation()
+        } catch (_: IOException) {
+            failed = true
+        } catch (_: IllegalStateException) {
+            failed = true
+        } catch (_: LinkageError) {
+            failed = true
+        } finally {
+            withContext(NonCancellable + OfficeRenderer.dispatcher) { opened?.close() }
+        }
+    }
+    val loaded = document
+    if (loaded == null) {
+        Box(modifier.background(colors.canvas), contentAlignment = Alignment.Center) {
+            if (failed) Text("Could not open this document", color = colors.content)
+            else OfficeLoadingIndicator(colors.accent)
+        }
+        return
+    }
+
+    var part by remember(loaded) { mutableIntStateOf(0) }
+    val sheetViewports = remember(loaded) { mutableMapOf<Int, MutableState<OfficeViewport>>() }
+    val viewportState = if (format == OfficeFormat.WORKBOOK) {
+        sheetViewports.getOrPut(part) { mutableStateOf(OfficeViewport()) }
+    } else {
+        remember(loaded, part) { mutableStateOf(OfficeViewport()) }
+    }
+    var page by remember(loaded) { mutableIntStateOf(0) }
+    val count = if (format.isContinuous) loaded.pageTops.size else loaded.parts.size
+    fun goTo(index: Int) {
+        if (index !in 0 until count) return
+        if (format.isContinuous) {
+            val position = loaded.pageTops[index].toFloat()
+            val current = viewportState.value
+            viewportState.value = current.copy(
+                origin = Offset(0f, position),
+                direction = IntOffset(0, if (position >= current.origin.y) 1 else -1),
+            )
+        } else {
+            part = index
+        }
+    }
+
+    val zoom = viewportState.value.zoom
+    val navigation = OfficePreviewNavigation(
+        index = if (format.isContinuous) page else part,
+        count = count,
+        format = format,
+        zoomPercent = (zoom * 100).roundToInt(),
+        sheetName = loaded.parts[part].name.takeIf { format == OfficeFormat.WORKBOOK },
+        navigate = ::goTo,
+        reset = {
+            viewportState.value = if (format == OfficeFormat.SLIDES) OfficeViewport()
+                else viewportState.value.copy(zoom = 1f)
+        },
+    )
+    Column(modifier.background(colors.surface)) {
+        key(loaded, part) {
+            OfficePartSurface(
+                loaded, format, part, viewportState, { page = it }, { goTo(part + it) }, colors,
+                Modifier.weight(1f).fillMaxWidth(),
+            )
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(colors.divider))
+        if (bottomBar != null) {
+            CompositionLocalProvider(LocalContentColor provides colors.content) {
+                bottomBar(navigation)
+            }
+        } else {
+            when (format) {
+                OfficeFormat.WORD, OfficeFormat.PDF -> OfficePageBar(navigation, zoom, colors)
+                OfficeFormat.WORKBOOK -> Row(
+                    Modifier.fillMaxWidth().padding(end = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OfficePartTabs(loaded, part, false, navigation::goTo, colors, Modifier.weight(1f))
+                    OfficeZoomButton(zoom, colors, onClick = navigation::resetZoom)
+                }
+                OfficeFormat.SLIDES -> {
+                    OfficePageBar(navigation, zoom, colors)
+                    if (count > 1) {
+                        OfficePartTabs(loaded, part, true, navigation::goTo, colors, Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfficeLoadingIndicator(color: Color) {
+    val label = "Loading document"
+    CircularProgressIndicator(Modifier.size(32.dp).semantics { contentDescription = label }, color = color)
+}
+
+@Composable
+private fun OfficePageBar(
+    navigation: OfficePreviewNavigation,
+    zoom: Float,
+    colors: OfficePreviewColors,
+) {
+    val page = navigation.index
+    val count = navigation.count
+    val buttonColors = IconButtonDefaults.iconButtonColors(contentColor = colors.content)
+    Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp)) {
+        if (count > 0) {
+            Row(
+                Modifier.align(Alignment.Center),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(colors = buttonColors, enabled = page > 0, onClick = { navigation.goTo(page - 1) }) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous")
+                }
+                Text(
+                    "${page + 1} / $count",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.content,
+                )
+                IconButton(colors = buttonColors, enabled = page + 1 < count, onClick = { navigation.goTo(page + 1) }) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next")
+                }
+            }
+        }
+        OfficeZoomButton(zoom, colors, Modifier.align(Alignment.CenterEnd), navigation::resetZoom)
+    }
+}
+
+@Composable
+private fun OfficeZoomButton(
+    zoom: Float,
+    colors: OfficePreviewColors,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val canReset = zoom != 1f
+    Box(
+        modifier.height(48.dp).widthIn(min = 52.dp)
+            .clickable(enabled = canReset, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            "${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall,
+            color = if (canReset) colors.accent else colors.secondaryContent,
+        )
+    }
+}
+
+@Composable
+private fun OfficePartTabs(
+    document: OfficeDocument,
+    part: Int,
+    thumbnails: Boolean,
+    onSelect: (Int) -> Unit,
+    colors: OfficePreviewColors,
+    modifier: Modifier,
+) {
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = part)
+    LaunchedEffect(part) {
+        if (state.layoutInfo.visibleItemsInfo.none { it.index == part }) state.animateScrollToItem(part)
+    }
+    LazyRow(
+        modifier,
+        state = state,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = if (thumbnails) 4.dp else 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        items(document.parts.size, key = { document.parts[it].nativeIndex }) { index ->
+            val selected = index == part
+            val shape = RoundedCornerShape(6.dp)
+            val accent = colors.accent
+            val tile = Modifier.clip(shape).selectable(selected, role = Role.Tab, onClick = { onSelect(index) })
+            if (thumbnails) {
+                Column(
+                    tile.width(78.dp).background(colors.canvas)
+                        .border(1.dp, if (selected) accent else colors.divider, shape)
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    OfficeSlideThumbnail(document, index)
+                    Text("${index + 1}", style = MaterialTheme.typography.labelSmall, color = if (selected) accent else colors.content)
+                }
+            } else {
+                Box(
+                    tile.height(48.dp).widthIn(min = 56.dp, max = 180.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        document.parts[index].name, style = MaterialTheme.typography.bodyMedium,
+                        color = if (selected) accent else colors.content,
+                        modifier = Modifier.padding(horizontal = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (selected) Box(Modifier.matchParentSize()) {
+                        Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).background(accent))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfficeSlideThumbnail(document: OfficeDocument, part: Int) {
+    var thumbnail by remember(document, part) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(document, part) {
+        thumbnail = withContext(OfficeRenderer.dispatcher) {
+            val extent = document.measure(part)
+            val scale = 192f / maxOf(extent.width, extent.height)
+            val pixels = IntSize(
+                (extent.width * scale).roundToInt().coerceAtLeast(1),
+                (extent.height * scale).roundToInt().coerceAtLeast(1),
+            )
+            document.render(part, OfficeTile(IntOffset.Zero, extent, pixels)).asImageBitmap()
+        }
+    }
+    Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+        thumbnail?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+    }
+}
+
+private data class OfficeViewport(
+    val zoom: Float = 1f,
+    val origin: Offset = Offset.Zero,
+    val direction: IntOffset = IntOffset(0, 1),
+)
+
+internal data class OfficeTile(val origin: IntOffset, val twips: IntSize, val pixels: IntSize) {
+    val area: IntRect get() = IntRect(origin, twips)
+    val rasterScale: Float get() = minOf(pixels.width.toFloat() / twips.width, pixels.height.toFloat() / twips.height)
+    val pixelCount: Int get() = pixels.width * pixels.height
+}
+
+private data class OfficeFrame(val tile: OfficeTile, val bitmap: ImageBitmap, val headers: OfficeGridHeaders?)
+
+private const val SHARP_TILE_SIDE = 768
+private const val SHARP_CACHE_PIXELS = 48 * 1024 * 1024 / 4
+
+private fun previewWindow(
+    area: IntRect, document: IntSize, direction: IntOffset, ahead: Float, behind: Float,
+): IntRect = IntRect(
+    left = (area.left - area.width * if (direction.x < 0) ahead else behind)
+        .roundToInt().coerceAtLeast(0),
+    top = (area.top - area.height * if (direction.y < 0) ahead else behind)
+        .roundToInt().coerceAtLeast(0),
+    right = (area.right + area.width * if (direction.x > 0) ahead else behind)
+        .roundToInt().coerceAtMost(document.width),
+    bottom = (area.bottom + area.height * if (direction.y > 0) ahead else behind)
+        .roundToInt().coerceAtMost(document.height),
+)
+
+private fun IntRect.covers(area: IntRect): Boolean =
+    left <= area.left && top <= area.top && right >= area.right && bottom >= area.bottom
+
+private fun missingSharpTile(
+    region: IntRect, pages: List<IntRect>, scale: Float, frames: List<OfficeFrame>,
+): OfficeTile? {
+    val span = (SHARP_TILE_SIDE / scale).toInt().coerceAtLeast(1)
+    for (page in pages) {
+        val wanted = page.intersect(region)
+        if (wanted.width <= 0 || wanted.height <= 0) continue
+        val firstX = page.left + (wanted.left - page.left) / span * span
+        val firstY = page.top + (wanted.top - page.top) / span * span
+        for (y in firstY until wanted.bottom step span) {
+            for (x in firstX until wanted.right step span) {
+                val extent = IntSize(minOf(span, page.right - x), minOf(span, page.bottom - y))
+                val area = IntRect(IntOffset(x, y), extent)
+                if (hasSharpCoverage(area.intersect(wanted), scale, frames)) continue
+                val pixels = IntSize(
+                    ceil(extent.width * scale).toInt().coerceIn(1, SHARP_TILE_SIDE),
+                    ceil(extent.height * scale).toInt().coerceIn(1, SHARP_TILE_SIDE),
+                )
+                return OfficeTile(area.topLeft, extent, pixels)
+            }
+        }
+    }
+    return null
+}
+
+private fun hasSharpCoverage(area: IntRect, scale: Float, frames: List<OfficeFrame>): Boolean {
+    var missing = listOf(area)
+    for (frame in frames) {
+        if (frame.tile.rasterScale < scale * 0.99f) continue
+        val tileArea = frame.tile.area
+        missing = missing.flatMap { rect ->
+            val overlap = rect.intersect(tileArea)
+            if (overlap.width <= 0 || overlap.height <= 0) {
+                listOf(rect)
+            } else {
+                listOf(
+                    IntRect(rect.left, rect.top, rect.right, overlap.top),
+                    IntRect(rect.left, overlap.bottom, rect.right, rect.bottom),
+                    IntRect(rect.left, overlap.top, overlap.left, overlap.bottom),
+                    IntRect(overlap.right, overlap.top, rect.right, overlap.bottom),
+                ).filter { it.width > 0 && it.height > 0 }
+            }
+        }
+        if (missing.isEmpty()) return true
+    }
+    return false
+}
+
+@Composable
+private fun OfficePartSurface(
+    document: OfficeDocument,
+    format: OfficeFormat,
+    part: Int,
+    viewportState: MutableState<OfficeViewport>,
+    onPageVisible: (Int) -> Unit,
+    onSlideSwipe: (Int) -> Unit,
+    colors: OfficePreviewColors,
+    modifier: Modifier,
+) {
+    var extent by remember(document, part) { mutableStateOf<IntSize?>(null) }
+    LaunchedEffect(document, part) {
+        extent = withContext(OfficeRenderer.dispatcher) { document.measure(part) }
+    }
+    val documentSize = extent
+    if (documentSize == null) {
+        Box(modifier.background(colors.canvas), contentAlignment = Alignment.Center) {
+            OfficeLoadingIndicator(colors.accent)
+        }
+        return
+    }
+
+    val isWorkbook = format == OfficeFormat.WORKBOOK
+    val isContinuous = format.isContinuous
+    val density = LocalDensity.current
+    val gutter = with(density) {
+        if (isWorkbook) IntSize(38.dp.roundToPx(), 26.dp.roundToPx()) else IntSize.Zero
+    }
+    BoxWithConstraints(modifier.clipToBounds()) {
+        val viewport = IntSize(constraints.maxWidth - gutter.width, constraints.maxHeight - gutter.height)
+        if (viewport.width <= 0 || viewport.height <= 0) return@BoxWithConstraints
+        val baseScale = when (format) {
+            OfficeFormat.WORKBOOK -> density.density / CALC_TWIPS_PER_PIXEL
+            OfficeFormat.WORD, OfficeFormat.PDF -> with(density) {
+                (viewport.width - 32.dp.toPx()).coerceAtLeast(1f) / documentSize.width
+            }
+            OfficeFormat.SLIDES -> minOf(
+                viewport.width.toFloat() / documentSize.width,
+                viewport.height.toFloat() / documentSize.height,
+            )
+        }
+
+        fun clampOrigin(origin: Offset, scale: Float): Offset = Offset(
+            origin.x.coerceIn(0f, (documentSize.width - viewport.width / scale).coerceAtLeast(0f)),
+            origin.y.coerceIn(0f, (documentSize.height - viewport.height / scale).coerceAtLeast(0f)),
+        )
+        fun contentOffset(scale: Float): Offset = Offset(
+            gutter.width + if (isWorkbook) 0f else (viewport.width - documentSize.width * scale).coerceAtLeast(0f) / 2f,
+            gutter.height + if (isWorkbook) 0f else (viewport.height - documentSize.height * scale).coerceAtLeast(0f) / 2f,
+        )
+        fun transform(focus: Offset, pan: Offset, zoomChange: Float) {
+            val (zoom, rawOrigin, direction) = viewportState.value
+            val oldScale = baseScale * zoom
+            val updatedZoom = (zoom * zoomChange).coerceIn(if (isWorkbook) 0.5f else 1f, 5f)
+            val newScale = baseScale * updatedZoom
+            val origin = clampOrigin(rawOrigin, oldScale)
+            val nextOrigin = origin + (focus - contentOffset(oldScale)) / oldScale -
+                (focus + pan - contentOffset(newScale)) / newScale
+            val clampedOrigin = clampOrigin(nextOrigin, newScale)
+            val movement = clampedOrigin - origin
+            val nextDirection = if (updatedZoom == zoom && movement != Offset.Zero) {
+                IntOffset(movement.x.sign.toInt(), movement.y.sign.toInt())
+            } else direction
+            viewportState.value = OfficeViewport(updatedZoom, clampedOrigin, nextDirection)
+        }
+
+        val (zoom, requestedOrigin) = viewportState.value
+        val scale = baseScale * zoom
+        val origin = clampOrigin(requestedOrigin, scale)
+        if (isContinuous && document.pageTops.isNotEmpty()) {
+            val target = document.pageTops.binarySearchBy(requestedOrigin.y) { it.toFloat() }
+            val bottom = documentSize.height - viewport.height / scale
+            val visiblePage = when {
+                requestedOrigin.y == 0f -> 0
+                target >= 0 -> target
+                origin.y > 0f && origin.y >= bottom - 1f -> document.pageTops.lastIndex
+                else -> {
+                    val anchor = origin.y + viewport.height * 0.2f / scale
+                    document.pageTops.indexOfLast { it <= anchor }.coerceAtLeast(0)
+                }
+            }
+            LaunchedEffect(visiblePage) { onPageVisible(visiblePage) }
+        }
+        val visibleWidth = minOf((viewport.width / scale).roundToInt(), documentSize.width).coerceAtLeast(1)
+        val visibleHeight = minOf((viewport.height / scale).roundToInt(), documentSize.height).coerceAtLeast(1)
+        val rasterZoom = if (isContinuous) {
+            listOf(1f, 1.25f, 1.5f, 2f, 3f, 4f, 5f).first { it >= zoom }
+        } else zoom
+        val rasterScale = minOf(
+            baseScale * rasterZoom,
+            2560f / maxOf(visibleWidth, visibleHeight),
+            sqrt(3_000_000f / (visibleWidth.toFloat() * visibleHeight)),
+        )
+        val tile = OfficeTile(
+            IntOffset(origin.x.roundToInt(), origin.y.roundToInt()),
+            IntSize(visibleWidth, visibleHeight),
+            IntSize((visibleWidth * rasterScale).roundToInt().coerceAtLeast(1),
+                (visibleHeight * rasterScale).roundToInt().coerceAtLeast(1)),
+        )
+        var rendered by remember(viewport) { mutableStateOf<OfficeFrame?>(null) }
+        var sharpFrames by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
+        var previews by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
+        var settledTile by remember(viewport) { mutableStateOf<OfficeTile?>(null) }
+        val latestTile by rememberUpdatedState(tile)
+        val latestDirection by rememberUpdatedState(viewportState.value.direction)
+        val latestScale by rememberUpdatedState(scale)
+        val latestSharpScale by rememberUpdatedState(baseScale * rasterZoom)
+        val currentSlideSwipe by rememberUpdatedState(onSlideSwipe)
+        if (isContinuous) {
+            LaunchedEffect(document, part, viewport, EditBus.invalidateTick) {
+                snapshotFlow { latestTile }.collectLatest {
+                    if (settledTile != null) delay(95)
+                    settledTile = it
+                }
+            }
+        }
+        LaunchedEffect(document, part, viewport, EditBus.invalidateTick) {
+            suspend fun paint(requested: OfficeTile): OfficeFrame =
+                withContext(OfficeRenderer.dispatcher) {
+                    val bitmap = document.render(part, requested).asImageBitmap()
+                    val headers = if (isWorkbook) document.gridHeaders(requested) else null
+                    OfficeFrame(requested, bitmap, headers)
+                }
+            if (!isContinuous) {
+                snapshotFlow { latestTile }.conflate().collect { rendered = paint(it) }
+                return@LaunchedEffect
+            }
+            var attemptedPreview: OfficeTile? = null
+            snapshotFlow { latestTile to settledTile }.conflate().collect {
+                while (true) {
+                    val visible = latestTile
+                    val targetScale = latestSharpScale
+                    val missingVisible = missingSharpTile(visible.area, document.pageFrames, targetScale, sharpFrames)
+                    val nextSharp = if (missingVisible == null) {
+                        val ahead = previewWindow(visible.area, documentSize, latestDirection, 0.30f, 0f)
+                        missingSharpTile(ahead, document.pageFrames, targetScale, sharpFrames)
+                    } else if (sharpFrames.isEmpty() || visible == settledTile) {
+                        missingVisible
+                    } else {
+                        null
+                    }
+                    if (nextSharp != null) {
+                        val frame = paint(nextSharp)
+                        val current = latestTile.area
+                        val retainedArea = previewWindow(current, documentSize, latestDirection, 0.30f, 0.35f)
+                        val overlap = nextSharp.area.intersect(retainedArea)
+                        if (overlap.width <= 0 || overlap.height <= 0) continue
+                        val frames = (sharpFrames + frame).toMutableList()
+                        var pixels = frames.sumOf { it.tile.pixelCount }
+                        while (pixels > SHARP_CACHE_PIXELS) {
+                            val index = frames.indexOfFirst {
+                                val visibleOverlap = it.tile.area.intersect(current)
+                                visibleOverlap.width <= 0 || visibleOverlap.height <= 0
+                            }.takeIf { it >= 0 } ?: frames.indexOfFirst {
+                                it.tile.rasterScale < latestSharpScale * 0.99f
+                            }
+                            if (index < 0) break
+                            pixels -= frames.removeAt(index).tile.pixelCount
+                        }
+                        sharpFrames = frames
+                        if (frame !in frames && visible == latestTile) break
+                        continue
+                    }
+                    if (missingVisible == null || previews.any {
+                            it.tile.area.covers(missingVisible.area.intersect(visible.area))
+                        }
+                    ) break
+                    val area = previewWindow(visible.area, documentSize, latestDirection, 0.90f, 0.35f)
+                    val previewScale = minOf(
+                        latestScale * 0.5f, 1200f / maxOf(area.width, area.height),
+                        sqrt(500_000f / (area.width.toFloat() * area.height)),
+                    )
+                    val request = OfficeTile(
+                        area.topLeft, IntSize(area.width, area.height),
+                        IntSize(
+                            (area.width * previewScale).roundToInt().coerceAtLeast(1),
+                            (area.height * previewScale).roundToInt().coerceAtLeast(1),
+                        ),
+                    )
+                    if (request == attemptedPreview) break
+                    attemptedPreview = request
+                    val preview = paint(request)
+                    val overlap = area.intersect(latestTile.area)
+                    if (overlap.width > 0 && overlap.height > 0) {
+                        previews = previews.takeLast(1) + preview
+                    } else {
+                        attemptedPreview = null
+                    }
+                }
+            }
+        }
+
+        // editing invalidation: drop cached frames, repaint visible area
+        LaunchedEffect(EditBus.invalidateTick) {
+            if (EditBus.invalidateTick > 0) {
+                sharpFrames = emptyList(); previews = emptyList(); rendered = null
+            }
+        }
+        val headerTextColor = colors.secondaryContent
+        val headerText = remember(headerTextColor, density) {
+            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = headerTextColor.toArgb()
+                textAlign = android.graphics.Paint.Align.CENTER
+                textSize = with(density) { 11.sp.toPx() }
+            }
+        }
+        val drawOrder = remember(sharpFrames) { sharpFrames.sortedBy { it.tile.rasterScale } }
+        val loading = if (isContinuous) drawOrder.isEmpty() else rendered == null
+        Canvas(
+            Modifier.fillMaxSize()
+                .pointerInput(documentSize, viewport, baseScale) {
+                    detectTapGestures(
+                        onTap = { focus ->
+                            if (EditBus.editing) {
+                                val sc = baseScale * viewportState.value.zoom
+                                val org = clampOrigin(viewportState.value.origin, sc)
+                                val layout = org + (focus - contentOffset(sc)) / sc
+                                val docPoint = document.layoutToDoc(layout)
+                                if (docPoint != null) { EditBus.tapTick++; OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 1) } }
+                            }
+                        },
+                        onDoubleTap = { focus ->
+                            if (EditBus.editing) {
+                                val sc = baseScale * viewportState.value.zoom
+                                val org = clampOrigin(viewportState.value.origin, sc)
+                                val layout = org + (focus - contentOffset(sc)) / sc
+                                val docPoint = document.layoutToDoc(layout)
+                                if (docPoint != null) OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 2) }
+                            } else {
+                                val currentZoom = viewportState.value.zoom
+                                transform(focus, Offset.Zero, if (currentZoom == 1f) 2f else 1f / currentZoom)
+                            }
+                        },
+                    )
+                }
+                .pointerInput(documentSize, viewport, baseScale) {
+                    detectOfficeNavigation(
+                        slideAtFit = { format == OfficeFormat.SLIDES && viewportState.value.zoom == 1f },
+                        onNavigate = { currentSlideSwipe(it) },
+                        onTransform = ::transform,
+                    )
+                },
+        ) {
+            drawRect(colors.canvas)
+            val frame = rendered
+            if (!isContinuous && frame == null) return@Canvas
+            val offset = contentOffset(scale)
+            clipRect(gutter.width.toFloat(), gutter.height.toFloat()) {
+                if (isWorkbook) drawRect(Color.White)
+                fun drawFrame(image: OfficeFrame) {
+                    val left = (image.tile.origin.x - origin.x) * scale + offset.x
+                    val top = (image.tile.origin.y - origin.y) * scale + offset.y
+                    drawImage(
+                        image.bitmap,
+                        dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                        dstSize = IntSize(
+                            ((left + image.tile.twips.width * scale).roundToInt() - left.roundToInt()).coerceAtLeast(1),
+                            ((top + image.tile.twips.height * scale).roundToInt() - top.roundToInt()).coerceAtLeast(1),
+                        ),
+                    )
+                }
+                if (isContinuous) {
+                    for (page in document.pageFrames) {
+                        val visible = page.intersect(tile.area)
+                        if (visible.width > 0 && visible.height > 0) {
+                            drawRect(Color.White,
+                                topLeft = (Offset(visible.left.toFloat(), visible.top.toFloat()) - origin) * scale + offset,
+                                size = Size(visible.width * scale, visible.height * scale))
+                        }
+                    }
+                    previews.forEach { drawFrame(it) }
+                    drawOrder.forEach { sharp ->
+                        val overlap = sharp.tile.area.intersect(tile.area)
+                        if (overlap.width > 0 && overlap.height > 0) drawFrame(sharp)
+                    }
+                } else {
+                    frame?.let { drawFrame(it) }
+                }
+            }
+            if (EditBus.editing) {
+                val offset2 = contentOffset(scale)
+                fun overlay(rect: IntRect?, fill: Color?, stroke: Color?) {
+                    val layout = rect?.let { document.docToLayout(it) } ?: return
+                    val tl = (Offset(layout.left.toFloat(), layout.top.toFloat()) - origin) * scale + offset2
+                    val sz = Size(layout.width * scale, layout.height * scale)
+                    if (fill != null) drawRect(fill, topLeft = tl, size = sz)
+                    if (stroke != null) drawRect(stroke, topLeft = tl, size = sz,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
+                }
+                EditBus.selectionRects.forEach { overlay(it, colors.accent.copy(alpha = 0.35f), null) }
+                overlay(EditBus.cellRect, null, colors.accent)
+                if (EditBus.cursorVisible) overlay(EditBus.cursorRect, colors.accent, null)
+            }
+            if (isWorkbook) drawOfficeGridHeaders(frame?.headers, gutter, scale, origin, headerText, colors.divider)
+        }
+        if (loading) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            OfficeLoadingIndicator(colors.accent)
+        }
+    }
+}
+
+private suspend fun PointerInputScope.detectOfficeNavigation(
+    slideAtFit: () -> Boolean,
+    onNavigate: (Int) -> Unit,
+    onTransform: (Offset, Offset, Float) -> Unit,
+) = coroutineScope {
+    var fling: Job? = null
+    val touchSlop = viewConfiguration.touchSlop
+    val slideThreshold = 52.dp.toPx()
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        fling?.cancel()
+        val tracker = VelocityTracker()
+        tracker.addPosition(down.uptimeMillis, down.position)
+        var totalPan = Offset.Zero
+        var totalZoom = 1f
+        var dragging = false
+        var usedMultipleFingers = false
+        var useSlideSwipe = slideAtFit()
+        var releasedAt: Long
+        var lastMove = down.uptimeMillis
+        var focus = down.position
+        do {
+            val event = awaitPointerEvent()
+            if (event.changes.any { it.isConsumed && it.position != it.previousPosition }) return@awaitEachGesture
+            val pressed = event.changes.count { it.pressed }
+            if (pressed > 1) {
+                usedMultipleFingers = true
+                useSlideSwipe = false
+            }
+            val pan = event.calculatePan()
+            val zoom = event.calculateZoom()
+            totalPan += pan
+            totalZoom *= zoom
+            if (pan != Offset.Zero || zoom != 1f) {
+                focus = event.calculateCentroid(useCurrent = false)
+                if (!usedMultipleFingers) {
+                    val change = event.changes.first()
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    lastMove = change.uptimeMillis
+                }
+            }
+            if (!dragging) {
+                val zoomMotion = abs(1f - totalZoom) * event.calculateCentroidSize(useCurrent = false)
+                dragging = zoomMotion > touchSlop || totalPan.getDistance() > touchSlop
+                if (dragging && !useSlideSwipe) onTransform(focus, totalPan, totalZoom)
+            } else if (!useSlideSwipe && (pan != Offset.Zero || zoom != 1f)) {
+                onTransform(focus, pan, zoom)
+            }
+            if (dragging) event.changes.forEach {
+                if (it.position != it.previousPosition) it.consume()
+            }
+            releasedAt = event.changes.first().uptimeMillis
+        } while (event.changes.any { it.pressed })
+
+        if (dragging) {
+            if (useSlideSwipe) {
+                if (abs(totalPan.x) >= slideThreshold && abs(totalPan.x) > abs(totalPan.y) * 1.2f) {
+                    onNavigate(if (totalPan.x < 0) 1 else -1)
+                }
+            } else if (!usedMultipleFingers && releasedAt - lastMove <= 70L) {
+                val velocity = tracker.calculateVelocity()
+                val distance = Offset(
+                    (velocity.x * 0.18f).coerceIn(-size.width.toFloat(), size.width.toFloat()),
+                    (velocity.y * 0.18f).coerceIn(-size.height.toFloat(), size.height.toFloat()),
+                )
+                if (distance.getDistance() > touchSlop) fling = launch {
+                    var previous = 0f
+                    Animatable(0f).animateTo(1f, tween(300, easing = LinearOutSlowInEasing)) {
+                        onTransform(focus, distance * (value - previous), 1f)
+                        previous = value
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun DrawScope.drawOfficeGridHeaders(
+    headers: OfficeGridHeaders?,
+    gutter: IntSize,
+    scale: Float,
+    origin: Offset,
+    text: android.graphics.Paint,
+    border: Color,
+) {
+    val x = gutter.width.toFloat()
+    val y = gutter.height.toFloat()
+    drawLine(border, Offset(0f, y), Offset(size.width, y))
+    drawLine(border, Offset(x, 0f), Offset(x, size.height))
+    if (headers == null) return
+
+    val baseline = (text.ascent() + text.descent()) / 2f
+    clipRect(left = x, bottom = y) {
+        for (label in headers.columns) {
+            val start = x + (label.start - origin.x) * scale
+            val end = x + (label.end - origin.x) * scale
+            if (end <= x || start >= size.width) continue
+            drawLine(border, Offset(end, 0f), Offset(end, y))
+            val center = (start + end) / 2f
+            val halfWidth = text.measureText(label.text) / 2f
+            if (center - halfWidth < maxOf(start, x) || center + halfWidth > minOf(end, size.width)) continue
+            clipRect(left = start, right = end) {
+                drawIntoCanvas { it.nativeCanvas.drawText(label.text, center, y / 2f - baseline, text) }
+            }
+        }
+    }
+    clipRect(top = y, right = x) {
+        for (label in headers.rows) {
+            val start = y + (label.start - origin.y) * scale
+            val end = y + (label.end - origin.y) * scale
+            if (end <= y || start >= size.height) continue
+            drawLine(border, Offset(0f, end), Offset(x, end))
+            val center = (start + end) / 2f
+            val halfHeight = text.textSize / 2f
+            if (center - halfHeight < maxOf(start, y) || center + halfHeight > minOf(end, size.height)) continue
+            drawIntoCanvas { it.nativeCanvas.drawText(label.text, x / 2f, center - baseline, text) }
+        }
+    }
+}

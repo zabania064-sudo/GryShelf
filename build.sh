@@ -21,7 +21,7 @@ ls -la "$SO"
 
 rm -rf "$W"; mkdir -p "$W"/{aars,classes,res-compiled,gen,dex}
 echo "== 1. extract AARs =="
-for f in "$LIBS"/*.aar; do n=$(basename "$f" .aar); mkdir -p "$W/aars/$n"; unzip -q -o "$f" -d "$W/aars/$n"; done
+for f in "$LIBS"/*.aar; do n=$(basename "$f" .aar); [ "$n" = "openpane-preview-0.1.8" ] && continue; mkdir -p "$W/aars/$n"; unzip -q -o "$f" -d "$W/aars/$n"; done
 ls "$W/aars" | wc -l
 echo "== 2. aapt2 compile =="
 "$BT/aapt2" compile --dir "$PROJ/res" -o "$W/res-compiled/app.zip" || exit 1
@@ -47,12 +47,12 @@ for j in "$W"/aars/*/classes.jar "$LIBS"/*.jar; do [ -e "$j" ] && CP="$CP:$j"; d
 CP="$CP:$STDLIB"
 JAVA_OPTS="-Xmx900m -XX:+UseSerialGC" "$KOTLINC" -cp "$CP" -d "$W/classes" \
   -Xplugin="$COMPOSE_PLUGIN" \
-  $(find "$PROJ/java" -name '*.kt') $(find "$W/gen" -name 'R.java') 2>&1 | grep -E "error:|warning: " | head -30
+  $(find "$PROJ/java" -name '*.kt') $(find "$PROJ/java" -name '*.java') $(find "$W/gen" -name 'R.java') 2>&1 | grep -E "error:|warning: " | head -30
 KEXIT=${PIPESTATUS[0]}; echo "kotlinc exit: $KEXIT"; [ "$KEXIT" = "0" ] || exit 1
 echo "app classes: $(find "$W/classes" -name '*.class' | wc -l)"
 echo "== 5. javac R =="
 JCP="$AJAR:$W/classes"; for j in "$W"/aars/*/classes.jar; do JCP="$JCP:$j"; done
-javac -cp "$JCP" -d "$W/classes" $(find "$W/gen" -name 'R.java') || exit 1
+javac -cp "$JCP" -d "$W/classes" $(find "$W/gen" -name 'R.java') $(find "$PROJ/java" -name '*.java') || exit 1
 echo "== 6. d8 =="
 (cd "$W/classes" && jar cf "$W/app-classes.jar" .)
 DEXIN="$W/app-classes.jar"
