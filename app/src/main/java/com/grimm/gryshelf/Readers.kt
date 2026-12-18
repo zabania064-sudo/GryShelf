@@ -156,10 +156,22 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             error.isNotBlank() -> Txt(error, 14, Dim)
             file == null -> Txt("Opening...", 14, Dim)
             else -> key(jumpKey, doc.type) { when (doc.type) {
-                "DOCX", "XLSX", "PPTX" -> OfficeLauncher(db, doc.copy(progress = position), file!!, jumpTo) { position = it }
-                "PDF" ->
-                    WebDocReader(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
+                "DOCX", "XLSX", "PPTX" -> OfficeLauncher(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
                         onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
+                "PDF" -> Column(Modifier.fillMaxSize()) {
+                    val pdfCtx = LocalContext.current
+                    if (chromeVisible) Row(Modifier.padding(bottom = 6.dp)) {
+                        Btn("Annotate / Sign / Form") {
+                            pdfCtx.startActivity(Intent(pdfCtx, PdfEditActivity::class.java)
+                                .putExtra("file", file!!.absolutePath)
+                                .putExtra("title", doc.displayTitle))
+                        }
+                    }
+                    Box(Modifier.weight(1f)) {
+                        WebDocReader(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
+                            onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
+                    }
+                }
                 "EPUB" -> EpubReader(db, doc.copy(progress = position), file!!,
                     onScrollHide = { chromeVisible = false }) { position = it }
                 else -> TextReader(db, doc, file!!,
@@ -562,7 +574,9 @@ fun TextReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
 // Returning from the office process lands here (no silent partial success):
 // reopen, switch to fallback, or inspect/export/share the monitor log.
 @Composable
-fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null, onPosition: (String) -> Unit) {
+fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null,
+                   chromeVisible: Boolean = true, onChrome: (Boolean) -> Unit = {},
+                   onPosition: (String) -> Unit) {
     val ctx = LocalContext.current
     var fallback by remember { mutableStateOf(false) }
     var returned by remember { mutableStateOf(false) }
@@ -592,7 +606,7 @@ fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null, onPosition
     }
     LaunchedEffect(doc.uri, jumpTo) { if (!fallback && !returned) launchOffice() }
     if (fallback) {
-        WebDocReader(db, doc, file, jumpTo, chromeVisible = true, onChrome = {}) { onPosition(it) }
+        WebDocReader(db, doc, file, jumpTo, chromeVisible, onChrome) { onPosition(it) }
         return
     }
     Column(Modifier.fillMaxSize()) {
