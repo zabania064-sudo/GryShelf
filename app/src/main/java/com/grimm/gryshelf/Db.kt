@@ -60,6 +60,7 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 2) {
             put("coverPath", d.coverPath.ifBlank { old?.coverPath ?: "" })
             put("lastOpened", old?.lastOpened ?: d.lastOpened)
             put("progress", old?.progress ?: d.progress)
+            put("inLibrary", if (old?.uri != null) (if (isInLibrary(d.uri)) 1 else 0) else 0)
         }
         writableDatabase.insertWithOnConflict("docs", null, v, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -67,6 +68,9 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 2) {
     fun byType(type: String): List<Doc> = query("type=?", arrayOf(type), "name COLLATE NOCASE ASC")
     fun recent(limit: Int = 30): List<Doc> = query("lastOpened>0", null, "lastOpened DESC LIMIT $limit")
     fun library(): List<Doc> = query("type='EPUB' OR inLibrary=1", null, "lastOpened DESC, name COLLATE NOCASE ASC")
+    fun isInLibrary(uri: String): Boolean =
+        readableDatabase.rawQuery("SELECT inLibrary FROM docs WHERE uri=?", arrayOf(uri)).use {
+            it.moveToFirst() && it.getInt(0) == 1 }
     fun setInLibrary(uri: String) { writableDatabase.execSQL("UPDATE docs SET inLibrary=1 WHERE uri=?", arrayOf(uri)) }
     fun addBookmark(uri: String, title: String, label: String, position: String): Long {
         val v = ContentValues().apply { put("uri", uri); put("title", title); put("label", label)

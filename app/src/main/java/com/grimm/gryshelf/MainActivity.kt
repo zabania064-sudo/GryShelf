@@ -133,8 +133,9 @@ fun App(db: Db, viewUri: String?) {
         scope.launch {
             val n = withContext(Dispatchers.IO) {
                 var total = 0
-                if (Environment.isExternalStorageManager()) total += scanAllFiles(ctx, db)
-                for (perm in ctx.contentResolver.persistedUriPermissions) total += scanTree(ctx, db, perm.uri)
+                val all = android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()
+                if (all) total += scanAllFiles(ctx, db)
+                else for (perm in ctx.contentResolver.persistedUriPermissions) total += scanTree(ctx, db, perm.uri)
                 total
             }
             status = "Indexed $n documents"; refresh++
@@ -275,11 +276,13 @@ fun timeAgo(t: Long): String {
             Spacer(Modifier.height(2.dp))
             Txt(progressLabel(d), 12, T.text2, maxLines = 1)
             val pct = progressPct(d.progress)
+            if (pct > 0) {
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 ProgressBar(pct, Modifier.weight(1f))
                 Spacer(Modifier.width(10.dp))
                 Txt("$pct%", 12, T.text2, bold = true)
+            }
             }
         }
     }
@@ -316,7 +319,7 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                             Icon(typeIcon(t), T.accent, 28)
                             Spacer(Modifier.height(8.dp))
                             Txt(t, 14, T.text, bold = true)
-                            Txt("${counts[t] ?: 0}", 12, T.text3)
+                            
                         }
                     }
                     repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -383,7 +386,7 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
 @Composable
 fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit, onRescan: () -> Unit) {
     val ctx = LocalContext.current
-    val allFiles = remember(refresh) { Environment.isExternalStorageManager() }
+    val allFiles = remember(refresh) { android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager() }
     var dir by remember { mutableStateOf<File?>(null) }
     var showDiag by remember { mutableStateOf(false) }
     val root = remember { Environment.getExternalStorageDirectory() }
@@ -490,7 +493,7 @@ fun LibraryTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
             Spacer(Modifier.weight(1f))
             IconBtn(GIcon.Plus, "Add books") { onAdd() }
         }
-        Txt("${books.size} books", 13, T.text2)
+        
         Spacer(Modifier.height(16.dp))
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("All", "Reading", "Unread", "Finished").forEach { f -> Chip(f, filter == f) { filter = f } }

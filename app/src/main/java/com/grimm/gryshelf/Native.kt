@@ -13,7 +13,6 @@ object Native {
     external fun nativeDocx(path: String): String
     external fun nativeXlsx(path: String): String
     external fun nativePptx(path: String): String
-    external fun nativeMakeEpub(spec: String, out: String): String
     fun version(): String = if (loadError != null) "core FAILED: $loadError" else try { nativeVersion() } catch (t: Throwable) { ErrLog.add("native-version", t); "core error: ${t.message}" }
 }
 
