@@ -8,6 +8,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
+import android.os.Handler
+import android.os.Looper
+import com.grimm.gryshelf.BgLog
 import org.libreoffice.kit.Document
 
 // Shared editing state between OfficeActivity chrome (toolbar/IME/save) and
@@ -37,14 +40,62 @@ object EditBus {
     internal var docToLayout: ((IntRect) -> IntRect?)? = null
 
     fun reset() {
+        mainHandler.removeCallbacks(pendingRunnable); pendingReason = null
         editing = false; dirty = false; saving = false; status = ""
         states = emptyMap(); cellFormula = ""; cellAddress = ""
         cursorRect = null; cellRect = null; selectionRects = emptyList()
         cursorVisible = false; docReady = false; document = null; format = null
+        invalidateTick = 0; tapTick = 0; lastInvalidate = null
+    }
+
+    // ---- local repaint forcing (v0.7.2 repaint fix) ----
+    // CALLBACK_INVALIDATE_TILES alone is not trusted: device symptom was
+    // selection highlight + keyboard suggestions with no visible text edit.
+    // Every edit batch forces invalidateTick++ locally after the LOK-thread
+    // command completes, debounced 65ms while typing (max-wait 300ms so a
+    // continuous burst still repaints), immediate on commit/Enter/save.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingReason: String? = null
+    private var pendingSince = 0L
+    private val pendingRunnable = Runnable {
+        val reason = pendingReason ?: "debounced"
+        pendingReason = null
+        invalidateTick++
+        BgLog.log("repaint", "force tick=$invalidateTick reason=$reason")
+    }
+
+    fun forceInvalidate(reason: String, immediate: Boolean = false) {
+        mainHandler.post {
+            if (immediate) {
+                mainHandler.removeCallbacks(pendingRunnable)
+                pendingReason = null
+                invalidateTick++
+                BgLog.log("repaint", "force tick=$invalidateTick reason=$reason immediate")
+            } else {
+                val now = System.currentTimeMillis()
+                if (pendingReason == null) pendingSince = now
+                pendingReason = reason
+                mainHandler.removeCallbacks(pendingRunnable)
+                // debounce 65ms, but never starve past 300ms of continuous typing
+                val wait = if (now - pendingSince >= 300) 0L else 65L
+                mainHandler.postDelayed(pendingRunnable, wait)
+            }
+        }
     }
 
     internal fun onCallback(signal: Int, payload: String?) {
         val p = payload.orEmpty()
+        // Instrument every callback (spec 2026-12-19): one device run must
+        // distinguish callback-not-delivered vs paint-blocked vs model-not-
+        // edited. No document content: CELL_FORMULA payload is content, so
+        // log its length only; other payloads are rects/state names.
+        // Payload head only for rect/state/address signals; formula, error,
+        // hyperlink and unknown payloads may carry content or paths.
+        if (signal !in HEAD_SAFE_SIGNALS) {
+            BgLog.log("callback", "signal=$signal len=${p.length} tick=$invalidateTick")
+        } else {
+            BgLog.log("callback", "signal=$signal tick=$invalidateTick payload=${p.take(80).replace('\n', ' ')}")
+        }
         when (signal) {
             Document.CALLBACK_INVALIDATE_TILES -> {
                 lastInvalidate = parseRect(p)
@@ -88,26 +139,51 @@ object EditBus {
     // ---- commands (all hop to LOK thread) ----
     fun uno(command: String, args: String? = null) {
         val doc = document ?: run { status = "Still opening document..."; return }
-        OfficeRenderer.post { doc.uno(command, args) }
-        if (command !in READ_ONLY_UNO) dirty = true
+        val mutating = command !in READ_ONLY_UNO
+        OfficeRenderer.post {
+            try { doc.uno(command, args) } finally {
+                BgLog.log("edit", "uno $command done")
+                if (mutating) forceInvalidate("uno:$command")
+            }
+        }
+        if (mutating) dirty = true
     }
     fun typeText(text: String) {
         val doc = document ?: run { status = "Still opening document..."; return }
         if (text.isEmpty()) return
         OfficeRenderer.post {
-            if (text.length > 24) doc.pasteText(text)
-            else for (ch in text) doc.keyChar(ch)
+            try {
+                if (text.length > 24) doc.pasteText(text)
+                else for (ch in text) doc.keyChar(ch)
+            } finally {
+                BgLog.log("edit", "typeText len=${text.length} done")
+                forceInvalidate("typeText")
+            }
         }
         dirty = true
     }
     fun key(keyCode: Int, charCode: Int = 0) {
         val doc = document ?: run { status = "Still opening document..."; return }
-        OfficeRenderer.post { doc.key(keyCode, charCode) }
+        val isEnter = keyCode == KEY_RETURN
+        OfficeRenderer.post {
+            try {
+                doc.key(keyCode, charCode)
+                if (isEnter && format == OfficeFormat.WORKBOOK) refreshCellFormulaFallback(doc)
+            } finally {
+                BgLog.log("edit", "key code=$keyCode char=$charCode done")
+                forceInvalidate("key:$keyCode", immediate = isEnter)
+            }
+        }
         dirty = true
     }
     fun pasteClipboard(text: String) {
         val doc = document ?: run { status = "Still opening document..."; return }
-        OfficeRenderer.post { doc.pasteText(text) }
+        OfficeRenderer.post {
+            try { doc.pasteText(text) } finally {
+                BgLog.log("edit", "paste len=${text.length} done")
+                forceInvalidate("paste")
+            }
+        }
         dirty = true
     }
     fun copySelection(onResult: (String) -> Unit) {
@@ -118,10 +194,29 @@ object EditBus {
     fun commitCell(text: String) {
         val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post {
-            doc.pasteText(text)
-            doc.key(KEY_RETURN, '\n'.code)
+            try {
+                doc.pasteText(text)
+                doc.key(KEY_RETURN, '\n'.code)
+                refreshCellFormulaFallback(doc)
+            } finally {
+                BgLog.log("edit", "commitCell len=${text.length} done")
+                forceInvalidate("commitCell", immediate = true)
+            }
         }
         dirty = true
+    }
+
+    // XLSX formula-bar local fallback (LOK thread): if CALLBACK_CELL_FORMULA
+    // never arrives, read the now-selected cell text directly so the bar does
+    // not keep showing the previous cell. A later real callback overwrites
+    // this with the true formula. Content itself is never logged.
+    private fun refreshCellFormulaFallback(doc: OfficeDocument) {
+        val text = runCatching { doc.selectedText() }.getOrDefault("")
+            .trimEnd('\n', '\r', '\t')
+        mainHandler.post {
+            cellFormula = text
+            BgLog.log("edit", "cellFormula fallback len=${text.length} addr=$cellAddress")
+        }
     }
     fun saveTo(temp: java.io.File, formatExt: String, onDone: (Boolean, String) -> Unit) {
         val doc = document ?: run { onDone(false, "Document not ready"); return }
@@ -130,7 +225,9 @@ object EditBus {
             var saveErr = ""
             val ok = try { doc.saveAs(temp, formatExt); temp.isFile && temp.length() > 0 }
                 catch (t: Throwable) { saveErr = "${t.javaClass.simpleName}: ${t.message}"; false }
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
+            BgLog.log("edit", "saveTo ok=$ok")
+            forceInvalidate("save", immediate = true)
+            mainHandler.post {
                 saving = false
                 onDone(ok, if (ok) "" else "Save failed in engine" + if (saveErr.isBlank()) "" else " ($saveErr)")
             }
@@ -138,6 +235,7 @@ object EditBus {
     }
 
     private val READ_ONLY_UNO = setOf(".uno:Copy")
+    private val HEAD_SAFE_SIGNALS = setOf(0, 1, 2, 3, 4, 5, 8, 13, 14, 17, 24, 25, 26, 28, 33, 34)
     const val KEY_RETURN = 1280
     const val KEY_ESCAPE = 1281
     const val KEY_TAB = 1282

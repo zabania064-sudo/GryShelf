@@ -62,6 +62,7 @@ class OfficeActivity : ComponentActivity() {
         val file = File(path)
         val ext = file.extension.lowercase()
         val editable = ext == "docx" || ext == "xlsx"
+        BgLog.init(this)
         EditBus.reset()
         BgLog.log(this, "office", "open ext=$ext editable=$editable")
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()

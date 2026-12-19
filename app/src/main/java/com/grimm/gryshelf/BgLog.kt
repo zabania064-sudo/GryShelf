@@ -22,6 +22,13 @@ object BgLog {
         Thread(r, "gryshelf-bglog").apply { isDaemon = true }
     }
     @Volatile private var enabledCache: Boolean? = null
+    @Volatile private var appCtx: Context? = null
+
+    // Context-free logging for engine callbacks/paint (EditBus, OfficePreview)
+    // which hold no Context. init() is called at OfficeActivity/OfficeRenderer
+    // entry; before init, log(tag,msg) is a no-op rather than a crash.
+    fun init(ctx: Context) { appCtx = ctx.applicationContext }
+    fun log(tag: String, msg: String) { appCtx?.let { log(it, tag, msg) } }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("gryshelf", Context.MODE_PRIVATE)
     fun enabled(ctx: Context): Boolean =

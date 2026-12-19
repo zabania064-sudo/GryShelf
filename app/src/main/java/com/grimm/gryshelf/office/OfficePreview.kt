@@ -4,6 +4,7 @@ package com.grimm.gryshelf.office
 // Upstream: https://github.com/zabania064-sudo/OpenPane (parent JackCaow/OpenPane)
 
 import android.content.Context
+import com.grimm.gryshelf.BgLog
 import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.util.Xml
@@ -148,6 +149,8 @@ internal object OfficeRenderer {
     private var engine: Office? = null
 
     fun open(context: Context, file: File, format: OfficeFormat): OfficeDocument {
+        BgLog.init(context)
+        BgLog.log("office", "renderer open format=$format")
         check(file.isFile && file.length() in 1..MAX_DOCUMENT_BYTES) { "Office file is empty or too large" }
         val office = engine ?: run {
             val data = context.getDir("office-preview", Context.MODE_PRIVATE)
@@ -171,8 +174,10 @@ internal object OfficeRenderer {
             opened = checkNotNull(office.open(source.toURI().toASCIIString())) { "Office file could not be loaded" }
             if (isPdf) check(opened.getDocumentType() == Document.TYPE_DRAWING)
             opened.setMessageCallback { signal, payload ->
+                BgLog.log("callback", "raw signal=$signal len=${payload?.length ?: -1} thread=${Thread.currentThread().name}")
                 android.os.Handler(android.os.Looper.getMainLooper()).post { EditBus.onCallback(signal, payload) }
             }
+            BgLog.log("office", "message callback registered")
             opened.initializeForRendering()
             val parts = when (format) {
                 OfficeFormat.WORD -> listOf(OfficePart(0, ""))
@@ -939,15 +944,52 @@ private fun OfficePartSurface(
             }
         }
         LaunchedEffect(document, part, viewport, EditBus.invalidateTick) {
-            suspend fun paint(requested: OfficeTile): OfficeFrame =
-                withContext(OfficeRenderer.dispatcher) {
+            val tickAtStart = EditBus.invalidateTick
+            suspend fun paint(requested: OfficeTile): OfficeFrame {
+                BgLog.log("paint", "request tick=$tickAtStart part=$part origin=${requested.origin} twips=${requested.twips} px=${requested.pixels}")
+                val frame = withContext(OfficeRenderer.dispatcher) {
                     val bitmap = document.render(part, requested).asImageBitmap()
                     val headers = if (isWorkbook) document.gridHeaders(requested) else null
                     OfficeFrame(requested, bitmap, headers)
                 }
+                BgLog.log("paint", "done tick=$tickAtStart origin=${requested.origin}")
+                return frame
+            }
             if (!isContinuous) {
-                snapshotFlow { latestTile }.conflate().collect { rendered = paint(it) }
+                // XLSX/PPTX: on an edit tick paint the visible tile directly
+                // (no settled gate exists here); old frame stays on screen
+                // until the new one is ready, then swaps atomically.
+                var lastPainted: OfficeTile? = null
+                if (tickAtStart > 0) {
+                    val visible = latestTile
+                    rendered = paint(visible)
+                    lastPainted = visible
+                    BgLog.log("paint", "direct visible tick=$tickAtStart swapped")
+                }
+                snapshotFlow { latestTile }.conflate().collect {
+                    if (it != lastPainted) { rendered = paint(it); lastPainted = it }
+                }
                 return@LaunchedEffect
+            }
+            if (tickAtStart > 0) {
+                // DOCX/PDF edit repaint (v0.7.2): paint every visible sharp
+                // tile directly, bypassing the settledTile gate, into a fresh
+                // list. The old frames stay drawn until the whole visible
+                // area is repainted, then swap in one assignment (no white
+                // flash, no blank). Stale offscreen frames are dropped at
+                // the swap so a reflowed document cannot resurface old text
+                // on scroll; they repaint through the normal path.
+                val fresh = mutableListOf<OfficeFrame>()
+                var guard = 0
+                while (guard++ < 128) {
+                    val missing = missingSharpTile(
+                        latestTile.area, document.pageFrames, latestSharpScale, fresh)
+                        ?: break
+                    fresh += paint(missing)
+                }
+                sharpFrames = fresh
+                previews = emptyList()
+                BgLog.log("paint", "direct visible tick=$tickAtStart tiles=${fresh.size} swapped")
             }
             var attemptedPreview: OfficeTile? = null
             snapshotFlow { latestTile to settledTile }.conflate().collect {
@@ -1014,12 +1056,11 @@ private fun OfficePartSurface(
             }
         }
 
-        // editing invalidation: drop cached frames, repaint visible area
-        LaunchedEffect(EditBus.invalidateTick) {
-            if (EditBus.invalidateTick > 0) {
-                sharpFrames = emptyList(); previews = emptyList(); rendered = null
-            }
-        }
+        // Editing invalidation no longer clears frames here (v0.7.2): the
+        // old frame stays visible until the paint effect's direct visible
+        // repaint swaps in fresh tiles atomically. Clearing first was the
+        // white-flash/blank path and, if the repaint then stalled on the
+        // settled gate, the stale-or-blank screen the Director reported.
         val headerTextColor = colors.secondaryContent
         val headerText = remember(headerTextColor, density) {
             android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
