@@ -101,10 +101,21 @@ object EditBus {
                 lastInvalidate = parseRect(p)
                 invalidateTick++
             }
-            Document.CALLBACK_INVALIDATE_VISIBLE_CURSOR -> {
-                cursorRect = parseRect(p); cursorVisible = cursorRect != null
+            Document.CALLBACK_INVALIDATE_VISIBLE_CURSOR,
+            Document.CALLBACK_INVALIDATE_VIEW_CURSOR -> {
+                // A fresh caret rect is proof of a caret: visible, blink
+                // phase reset by the rect change in OfficePreview.
+                parseRect(p)?.let { cursorRect = it; cursorVisible = true }
             }
-            Document.CALLBACK_CURSOR_VISIBLE -> cursorVisible = p.trim() == "true"
+            Document.CALLBACK_CURSOR_VISIBLE,
+            Document.CALLBACK_VIEW_CURSOR_VISIBLE -> {
+                // Advisory only, never a latch: v0.7.2 let a "false" here
+                // hide the caret permanently even though rect callbacks
+                // kept arriving (signal-latch bug). A known rect while
+                // editing wins; the local blink owns visibility.
+                if (p.trim() == "true") cursorVisible = true
+                else if (cursorRect == null) cursorVisible = false
+            }
             Document.CALLBACK_TEXT_SELECTION -> selectionRects = parseRects(p)
             Document.CALLBACK_CELL_CURSOR -> cellRect = parseRect(p)
             Document.CALLBACK_CELL_FORMULA -> cellFormula = p
@@ -148,16 +159,49 @@ object EditBus {
         }
         if (mutating) dirty = true
     }
-    fun typeText(text: String) {
+    // WordCraft-style insert (v0.7.3): committed IME text goes straight
+    // into the document at the engine caret via pasteText (document-
+    // targeted, replaces selection). Workbook keeps per-char key events:
+    // pasting into a Calc cell replaces the cell, so successive committed
+    // words would overwrite each other instead of appending in cell edit.
+    // Control chars inside committed text become control keys, charCode 0.
+    fun insertText(text: String) {
         val doc = document ?: run { status = "Still opening document..."; return }
         if (text.isEmpty()) return
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        val workbook = format == OfficeFormat.WORKBOOK
         OfficeRenderer.post {
             try {
-                if (text.length > 24) doc.pasteText(text)
-                else for (ch in text) doc.keyChar(ch)
+                val segment = StringBuilder()
+                fun flushSegment() {
+                    if (segment.isEmpty()) return
+                    val seg = segment.toString(); segment.setLength(0)
+                    if (workbook) for (ch in seg) doc.keyChar(ch) else doc.pasteText(seg)
+                }
+                for (ch in normalized) {
+                    when (ch) {
+                        '\n' -> { flushSegment(); doc.key(KEY_RETURN, 0) }
+                        '\t' -> { flushSegment(); doc.key(KEY_TAB, 0) }
+                        else -> segment.append(ch)
+                    }
+                }
+                flushSegment()
             } finally {
-                BgLog.log("edit", "typeText len=${text.length} done")
-                forceInvalidate("typeText")
+                BgLog.log("edit", "insertText len=${normalized.length} done")
+                forceInvalidate("insertText", immediate = normalized.contains('\n'))
+            }
+        }
+        dirty = true
+    }
+    fun deleteBackward(count: Int) = deleteRun(KEY_BACKSPACE, count)
+    fun deleteForward(count: Int) = deleteRun(KEY_DELETE, count)
+    private fun deleteRun(keyCode: Int, count: Int) {
+        val doc = document ?: run { status = "Still opening document..."; return }
+        val n = count.coerceIn(1, 4096)
+        OfficeRenderer.post {
+            try { repeat(n) { doc.key(keyCode, 0) } } finally {
+                BgLog.log("edit", "delete key=$keyCode count=$n done")
+                forceInvalidate("delete:$keyCode")
             }
         }
         dirty = true
@@ -196,7 +240,7 @@ object EditBus {
         OfficeRenderer.post {
             try {
                 doc.pasteText(text)
-                doc.key(KEY_RETURN, '\n'.code)
+                doc.key(KEY_RETURN, 0)
                 refreshCellFormulaFallback(doc)
             } finally {
                 BgLog.log("edit", "commitCell len=${text.length} done")

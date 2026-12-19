@@ -1,13 +1,15 @@
 package com.grimm.gryshelf
 
 // Office engine in :office process: DOCX/XLSX edit, PPTX read-only.
-// v0.7: focus-race crash fix, no monitor UI, quiet background log.
+// v0.7.3: WordCraft-style command input (DocInputView/BaseInputConnection)
+// replacing the sentinel BasicTextField that withheld Gboard composition.
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
 import android.os.Process
+import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -25,14 +27,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -44,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.grimm.gryshelf.office.DocInputView
 import com.grimm.gryshelf.office.EditBus
 import com.grimm.gryshelf.office.OfficeFormat
 import com.grimm.gryshelf.office.OfficePreview
@@ -79,8 +77,8 @@ class OfficeActivity : ComponentActivity() {
                 var confirmClose by remember { mutableStateOf(false) }
                 var chromeVisible by remember { mutableStateOf(true) }
                 var chromeTick by remember { mutableStateOf(0) }
-                val keyboard = LocalSoftwareKeyboardController.current
-                val imeFocus = remember { FocusRequester() }
+                var docInput by remember { mutableStateOf<DocInputView?>(null) }
+                var imeFocused by remember { mutableStateOf(false) }
                 LaunchedEffect(chromeVisible, chromeTick, EditBus.editing) {
                     if (chromeVisible && !EditBus.editing) {
                         kotlinx.coroutines.delay(1200); chromeVisible = false
@@ -111,22 +109,29 @@ class OfficeActivity : ComponentActivity() {
                         }
                     }
                 }
-                // Focus AFTER composition: the IME field only exists while
-                // editing; requesting synchronously in the Edit click threw
-                // FocusRequester-not-initialized and killed :office (5/5).
-                var imeFocused by remember { mutableStateOf(false) }
-                fun requestIme() { runCatching { imeFocus.requestFocus() }; keyboard?.show() }
-                LaunchedEffect(EditBus.editing, EditBus.tapTick, EditBus.docReady) {
+                // Command-input focus: the DocInputView exists only while
+                // editing; request focus after composition/layout, retry
+                // until granted, then show the IME against that view.
+                fun requestIme() {
+                    val view = docInput ?: return
+                    view.requestFocus()
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+                }
+                LaunchedEffect(EditBus.editing, EditBus.tapTick, EditBus.docReady, docInput) {
                     if (EditBus.editing && EditBus.docReady) {
-                        // retry: focus request before layout attach throws and
-                        // was swallowed in v0.7; keyboard only shows once the
-                        // field truly holds focus
                         repeat(12) {
-                            if (imeFocused) { keyboard?.show(); return@LaunchedEffect }
+                            if (imeFocused) { requestIme(); return@LaunchedEffect }
                             requestIme()
                             kotlinx.coroutines.delay(150)
                         }
                         if (!imeFocused) BgLog.log(this@OfficeActivity, "edit", "ime focus not granted")
+                    }
+                }
+                LaunchedEffect(EditBus.editing) {
+                    if (!EditBus.editing) {
+                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                        imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
                     }
                 }
                 LaunchedEffect(Unit) {
@@ -220,39 +225,25 @@ class OfficeActivity : ComponentActivity() {
                                 Btn("Zoom ${nav.zoomPercent}%") { chromeTick++; nav.resetZoom() }
                             }
                         })
-                    // IME bridge: sentinel-space field; diffs become key events.
-                    // Composition commits arrive as text; backspace deletes sentinel.
+                    // IME command input (v0.7.3): focusable AndroidView whose
+                    // BaseInputConnection turns commit/composing/delete/key
+                    // callbacks into document commands. No sentinel text,
+                    // no composition gate. XLSX formula bar above is kept
+                    // as its own field for cell value/formula entry.
                     if (EditBus.editing) {
-                        // Sentinel-space bridge, composition-safe: while the IME
-                        // is composing (autocorrect/Gboard) we keep its value
-                        // untouched; only the committed diff becomes key events.
-                        // v0.7 reset the String on every change, which killed
-                        // composition and lost characters / cursor position.
-                        var imeValue by remember {
-                            mutableStateOf(TextFieldValue(" ", TextRange(1)))
-                        }
-                        BasicTextField(
-                            value = imeValue,
-                            onValueChange = { next ->
-                                if (next.composition != null) {
-                                    imeValue = next
-                                } else {
-                                    val text = next.text
-                                    when {
-                                        text.isEmpty() ->
-                                            EditBus.key(EditBus.KEY_BACKSPACE, 8)
-                                        text.startsWith(" ") && text.length > 1 ->
-                                            EditBus.typeText(text.substring(1))
-                                        text != " " -> EditBus.typeText(text)
+                        AndroidView(
+                            factory = { ctx ->
+                                DocInputView(ctx).also { view ->
+                                    view.setOnFocusChangeListener { _, hasFocus ->
+                                        imeFocused = hasFocus
+                                        BgLog.log(this@OfficeActivity, "ime", "focus=$hasFocus")
                                     }
-                                    imeValue = TextFieldValue(" ", TextRange(1))
+                                    docInput = view
                                 }
                             },
-                            modifier = Modifier.size(48.dp, 1.dp).focusRequester(imeFocus)
-                                .onFocusChanged { imeFocused = it.isFocused }
-                                .semantics { contentDescription = "Document text input" },
-                            textStyle = TextStyle(color = Color.Transparent, fontSize = 1.sp),
-                            cursorBrush = SolidColor(Color.Transparent),
+                            update = { view -> if (docInput !== view) docInput = view },
+                            onRelease = { view -> if (docInput === view) docInput = null },
+                            modifier = Modifier.size(48.dp, 1.dp),
                         )
                     }
                     }
@@ -328,8 +319,8 @@ class OfficeActivity : ComponentActivity() {
             ToolBtn("⧉", "Copy selection") { onCopy() }
             ToolBtn("✂", "Cut selection") { EditBus.uno(".uno:Cut") }
             ToolBtn("▤", "Paste") { onPaste() }
-            ToolBtn("⌫", "Backspace") { EditBus.key(EditBus.KEY_BACKSPACE, 8) }
-            ToolBtn("⏎", "Enter") { EditBus.key(EditBus.KEY_RETURN, '\n'.code) }
+            ToolBtn("⌫", "Backspace") { EditBus.key(EditBus.KEY_BACKSPACE, 0) }
+            ToolBtn("⏎", "Enter") { EditBus.key(EditBus.KEY_RETURN, 0) }
             ToolBtn("Done", "Done editing") { EditBus.editing = false }
         }
     }

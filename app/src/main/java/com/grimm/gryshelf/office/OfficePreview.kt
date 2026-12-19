@@ -414,8 +414,8 @@ internal class OfficeDocument(
     fun uno(command: String, args: String?) = document.postUnoCommand(command, args, false)
     fun keyChar(ch: Char) {
         when (ch) {
-            '\n', '\r' -> key(EditBus.KEY_RETURN, '\n'.code)
-            '\t' -> key(EditBus.KEY_TAB, '\t'.code)
+            '\n', '\r' -> key(EditBus.KEY_RETURN, 0)
+            '\t' -> key(EditBus.KEY_TAB, 0)
             else -> {
                 document.postKeyEvent(Document.KEY_EVENT_PRESS, ch.code, 0)
                 document.postKeyEvent(Document.KEY_EVENT_RELEASE, ch.code, 0)
@@ -480,6 +480,7 @@ internal class OfficeDocument(
     }
 }
 
+private val CaretBlue = Color(0xFF1A73E8)
 private const val CALC_TWIPS_PER_PIXEL = 15f
 private const val MAX_DOCUMENT_BYTES = 25L * 1024 * 1024
 
@@ -926,6 +927,17 @@ private fun OfficePartSurface(
             IntSize((visibleWidth * rasterScale).roundToInt().coerceAtLeast(1),
                 (visibleHeight * rasterScale).roundToInt().coerceAtLeast(1)),
         )
+        // Caret blink: phase resets visible on every caret move/edit so
+        // typing feedback is never in the off phase; 530ms half-period.
+        var caretBlinkOn by remember { mutableStateOf(true) }
+        LaunchedEffect(EditBus.editing, EditBus.cursorRect) {
+            caretBlinkOn = true
+            if (!EditBus.editing) return@LaunchedEffect
+            while (true) {
+                kotlinx.coroutines.delay(530)
+                caretBlinkOn = !caretBlinkOn
+            }
+        }
         var rendered by remember(viewport) { mutableStateOf<OfficeFrame?>(null) }
         var sharpFrames by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
         var previews by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
@@ -1143,6 +1155,12 @@ private fun OfficePartSurface(
                 }
             }
             if (EditBus.editing) {
+                // Caret (v0.7.3): blue, minimum 2.5px wide in screen pixels.
+                // v0.7.2 drew the white theme accent at docToLayout width
+                // (min 2 layout units) times scale (~0.06 px/unit on a
+                // phone-width page) = sub-pixel white on a white page.
+                // Visibility is owned by the local blink + known rect, not
+                // the engine CURSOR_VISIBLE signal (latch bug, see EditBus).
                 val offset2 = contentOffset(scale)
                 fun overlay(rect: IntRect?, fill: Color?, stroke: Color?) {
                     val layout = rect?.let { document.docToLayout(it) } ?: return
@@ -1152,9 +1170,22 @@ private fun OfficePartSurface(
                     if (stroke != null) drawRect(stroke, topLeft = tl, size = sz,
                         style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
                 }
-                EditBus.selectionRects.forEach { overlay(it, colors.accent.copy(alpha = 0.35f), null) }
-                overlay(EditBus.cellRect, null, colors.accent)
-                if (EditBus.cursorVisible) overlay(EditBus.cursorRect, colors.accent, null)
+                EditBus.selectionRects.forEach { overlay(it, CaretBlue.copy(alpha = 0.30f), null) }
+                overlay(EditBus.cellRect, null, CaretBlue)
+                if (caretBlinkOn) {
+                    val layout = EditBus.cursorRect?.let { document.docToLayout(it) }
+                    if (layout != null) {
+                        val tl = (Offset(layout.left.toFloat(), layout.top.toFloat()) - origin) * scale + offset2
+                        drawRect(
+                            CaretBlue,
+                            topLeft = tl,
+                            size = Size(
+                                maxOf(layout.width * scale, 2.5f),
+                                maxOf(layout.height * scale, 12f),
+                            ),
+                        )
+                    }
+                }
             }
             if (isWorkbook) drawOfficeGridHeaders(frame?.headers, gutter, scale, origin, headerText, colors.divider)
         }
