@@ -112,6 +112,14 @@ fun typeIcon(type: String): GIcon = when (type) {
     }
 }
 
+@Composable fun MenuBtn(desc: String, onClick: () -> Unit) {
+    // visible equivalent of long-press menus (HCI: no hidden-only actions)
+    Box(Modifier.size(48.dp).clip(RoundedCornerShape(999.dp)).background(Color(0xB3101216))
+        .clickable { onClick() }
+        .semantics { role = Role.Button; contentDescription = desc },
+        contentAlignment = Alignment.Center) { Icon(GIcon.More, T.text, 22) }
+}
+
 @Composable fun EmptyState(title: String, body: String, action: String? = null, onAction: (() -> Unit)? = null) {
     Column(Modifier.fillMaxWidth().padding(vertical = 40.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
@@ -124,7 +132,7 @@ fun typeIcon(type: String): GIcon = when (type) {
     }
 }
 
-enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus }
+enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus, More }
 @Composable fun Icon(kind: GIcon, color: Color, size: Int = 24) {
     Canvas(Modifier.size(size.dp)) {
         val w = this.size.width; val h = this.size.height
@@ -160,6 +168,7 @@ enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chev
             GIcon.Share -> { line(12f to 15f,12f to 4f); line(7f to 8f,12f to 3f,17f to 8f); line(5f to 13f,5f to 20f,19f to 20f,19f to 13f) }
             GIcon.Close -> { line(6f to 6f,18f to 18f); line(18f to 6f,6f to 18f) }
             GIcon.Minus -> line(5f to 12f,19f to 12f)
+            GIcon.More -> { drawCircle(color, w*0.055f, p(12f,5f)); drawCircle(color, w*0.055f, p(12f,12f)); drawCircle(color, w*0.055f, p(12f,19f)) }
         }
     }
 }

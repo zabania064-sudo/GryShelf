@@ -2,7 +2,7 @@
 # GryShelf manual build: Rust core -> aapt2 -> kotlinc(compose) -> javac R -> d8 -> align -> sign
 set -uo pipefail
 export JAVA_HOME="$HOME/workspace/jdk"; export PATH="$JAVA_HOME/bin:$PATH"
-P="$HOME/workspace/reader-app"; export TMPDIR="$P/tmp"; mkdir -p "$TMPDIR"
+P="$(cd "$(dirname "$0")" && pwd)"; export TMPDIR="$P/tmp"; mkdir -p "$TMPDIR"
 SDK="$HOME/workspace/android-sdk"; BT="$SDK/build-tools/35.0.0"; AJAR="$SDK/platforms/android-35/android.jar"
 LIBS="$P/libs"; W="$P/work"; PROJ="$P/app/src/main"
 KOTLINC="$HOME/workspace/kotlinc-2.2.21/bin/kotlinc"; STDLIB="$HOME/workspace/kotlinc-2.2.21/lib/kotlin-stdlib.jar"

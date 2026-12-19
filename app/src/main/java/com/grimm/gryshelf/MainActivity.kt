@@ -172,6 +172,8 @@ fun App(db: Db, viewUri: String?) {
         }
     }
 
+    var pendingGroupId by remember { mutableStateOf<Long?>(null) }
+    var pendingGroupLabel by remember { mutableStateOf("") }
     val bookLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -190,13 +192,15 @@ fun App(db: Db, viewUri: String?) {
                             db.upsert(Doc(uri.toString(), name, name.substringAfterLast('.', ""), type,
                                 0, 0, "", "", "", "", 0, ""))
                             db.setInLibrary(uri.toString()); added++
+                            pendingGroupId?.let { db.addToGroup(it, uri.toString()) }
                             if (type == "EPUB") enrichEpub(ctx, db, uri.toString())
                         } catch (t: Throwable) { ErrLog.add("library-add", t); failed.add(name) }
                     }
                 }
-                status = "Added $added to Library" +
+                status = "Added $added to " + (if (pendingGroupId != null) "group $pendingGroupLabel" else "Library") +
                     (if (skipped.isEmpty()) "" else " · skipped ${skipped.size} unsupported: ${skipped.take(3).joinToString(", ")}" + if (skipped.size > 3) " +${skipped.size - 3} more" else "") +
                     (if (failed.isEmpty()) "" else " · problems: ${failed.take(3).joinToString(", ")}")
+                pendingGroupId = null; pendingGroupLabel = ""
                 refresh++
             }
         }
@@ -224,7 +228,7 @@ fun App(db: Db, viewUri: String?) {
                         1 -> FilesTab(db, refresh, onDoc = { openDoc(it) },
                             onAddFolder = { folderLauncher.launch(null) }, onRescan = { rescanAll() })
                         else -> LibraryTab(db, refresh, status, onDoc = { openDoc(it) },
-                            onAdd = { bookLauncher.launch(arrayOf("*/*")) })
+                            onAdd = { gid, label -> pendingGroupId = gid; pendingGroupLabel = label; bookLauncher.launch(arrayOf("*/*")) })
                     }
                 }
                 Row(Modifier.fillMaxWidth().background(T.s1).border(1.dp, T.outline).padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -507,7 +511,8 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
             val pct = progressPct(b.progress)
             if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
                 .background(Color(0xB3101216)).padding(6.dp)) { ProgressBar(pct) }
-            if (pct >= 100) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)
+            Box(Modifier.align(Alignment.TopEnd)) { MenuBtn("Options for ${b.displayTitle}") { onLongClick() } }
+            if (pct >= 100) Box(Modifier.align(Alignment.TopStart).padding(8.dp)
                 .clip(RoundedCornerShape(999.dp)).background(T.s4).padding(6.dp)) {
                 Icon(GIcon.Check, T.text, 14)
             }
@@ -556,7 +561,7 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
+fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, onAdd: (Long?, String) -> Unit) {
     val ctx = LocalContext.current
     var localRefresh by remember { mutableStateOf(0) }
     val books = remember(refresh, localRefresh) { db.library() }
@@ -569,6 +574,8 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
     var creatingGroup by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<Group?>(null) }
     var deleting by remember { mutableStateOf<Group?>(null) }
+    var removing by remember { mutableStateOf<Doc?>(null) }
+    BackHandler(enabled = openGroup != null) { openGroup = null }
     fun bump(msg: String? = null) { localRefresh++; if (msg != null) Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() }
 
     val g = openGroup
@@ -581,7 +588,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                     SerifTxt(g.label, 20, T.text, maxLines = 1)
                     Txt("${gdocs.size} book${if (gdocs.size == 1) "" else "s"}", 12, T.text2)
                 }
-                IconBtn(GIcon.Plus, "Add books") { onAdd() }
+                IconBtn(GIcon.Plus, "Add books to ${g.label}") { onAdd(g.id, g.label) }
             }
             Spacer(Modifier.height(14.dp))
             if (gdocs.isEmpty()) EmptyState("No books in this group yet",
@@ -596,7 +603,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
             SerifTxt("Library", 22, T.text)
             Spacer(Modifier.weight(1f))
             if (tab == "Groups") IconBtn(GIcon.Plus, "New group") { creatingGroup = true }
-            IconBtn(GIcon.Plus, "Add books") { onAdd() }
+            IconBtn(GIcon.Plus, "Add books") { onAdd(null, "") }
         }
         if (status.isNotBlank()) Txt(status, 12, T.text2)
         Spacer(Modifier.height(14.dp))
@@ -633,6 +640,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                                 Spacer(Modifier.height(8.dp)); SerifTxt(grp.label, 14, T.text, maxLines = 3)
                             }
                             Box(Modifier.align(Alignment.CenterStart).width(3.dp).fillMaxHeight().background(T.s4))
+                            Box(Modifier.align(Alignment.TopEnd)) { MenuBtn("Options for group ${grp.label}") { menuGroup = grp } }
                         }
                         Spacer(Modifier.height(8.dp))
                         SerifTxt(grp.label, 14, T.text, maxLines = 2)
@@ -654,8 +662,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
         items.add("New group with this book" to { menuDoc = null; newGroupFor = b })
         if (inGroup != null) items.add("Remove from group" to {
             db.removeFromGroup(inGroup.id, b.uri); menuDoc = null; bump("Removed from ${inGroup.label}") })
-        items.add("Remove from Library" to {
-            db.removeFromLibrary(b.uri); menuDoc = null; bump("Removed from Library") })
+        items.add("Remove from Library" to { menuDoc = null; removing = b })
         MenuDialog(b.displayTitle, items) { menuDoc = null }
     }
     menuGroup?.let { grp ->
@@ -682,6 +689,11 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
         MenuDialog("Delete group \"${grp.label}\"? Books stay in Library.", listOf(
             "Delete group" to { db.deleteGroup(grp.id); deleting = null; bump("Group deleted") }
         )) { deleting = null }
+    }
+    removing?.let { b ->
+        MenuDialog("Remove \"${b.displayTitle}\" from Library All list? Group memberships, progress and bookmarks are kept; the file is not deleted.", listOf(
+            "Remove from All list" to { db.removeFromLibrary(b.uri); removing = null; bump("Removed from Library All list") }
+        )) { removing = null }
     }
 }
 fun progressPct(progress: String): Int {
@@ -734,7 +746,7 @@ fun scanAllFiles(ctx: Context, db: Db): ScanResult {
                 enrichEpub(ctx, db, uri)
         }
     }
-    try { walk(root, 0); if (complete) db.pruneTree("allfiles", seen) else ErrLog.add("scan-all", "truncated walk, prune skipped") }
+    try { walk(root, 0); if (complete && seen.isNotEmpty()) db.pruneTree("allfiles", seen) else { complete = false; ErrLog.add("scan-all", "truncated/empty walk, prune skipped") } }
     catch (t: Throwable) { ErrLog.add("scan-all", t); complete=false }
     return ScanResult(count, complete)
 }

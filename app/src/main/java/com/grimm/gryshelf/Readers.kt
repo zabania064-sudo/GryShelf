@@ -25,6 +25,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
@@ -137,7 +140,7 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
                             jumpTo = idx; jumpKey++
                             db.setProgress(doc.uri, b.position); position = b.position
                             showMarks = false
-                            Toast.makeText(ctx, "Jumped to ${b.label}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(ctx, "Opening at bookmark ${b.label}", Toast.LENGTH_SHORT).show()
                         }.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(GIcon.Bookmark, T.icon, 18); Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
@@ -158,20 +161,8 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             else -> key(jumpKey, doc.type) { when (doc.type) {
                 "DOCX", "XLSX", "PPTX" -> OfficeLauncher(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
                         onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
-                "PDF" -> Column(Modifier.fillMaxSize()) {
-                    val pdfCtx = LocalContext.current
-                    if (chromeVisible) Row(Modifier.padding(bottom = 6.dp)) {
-                        Btn("Annotate / Sign / Form") {
-                            pdfCtx.startActivity(Intent(pdfCtx, PdfEditActivity::class.java)
-                                .putExtra("file", file!!.absolutePath)
-                                .putExtra("title", doc.displayTitle))
-                        }
-                    }
-                    Box(Modifier.weight(1f)) {
-                        WebDocReader(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
-                            onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
-                    }
-                }
+                "PDF" -> WebDocReader(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
+                        onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
                 "EPUB" -> EpubReader(db, doc.copy(progress = position), file!!,
                     onScrollHide = { chromeVisible = false }) { position = it }
                 else -> TextReader(db, doc, file!!,
@@ -179,8 +170,10 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             } }
         }
       }
-      if (!chromeVisible) Box(Modifier.align(Alignment.TopCenter).width(72.dp).height(24.dp)
-          .clickable { pokeChrome() }, contentAlignment = Alignment.Center) {
+      if (!chromeVisible) Box(Modifier.align(Alignment.TopCenter).width(120.dp).height(48.dp)
+          .clickable { pokeChrome() }
+          .semantics { role = androidx.compose.ui.semantics.Role.Button
+              contentDescription = "Show reader controls" }, contentAlignment = Alignment.Center) {
           Box(Modifier.width(36.dp).height(4.dp).clip(RoundedCornerShape(999.dp)).background(T.s4))
       }
     }
@@ -604,7 +597,7 @@ fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null,
             .putExtra("startPos", jumpTo ?: (doc.progress.substringBefore("/").toIntOrNull() ?: 0))
         officeLauncher.launch(i)
     }
-    LaunchedEffect(doc.uri, jumpTo) { if (!fallback && !returned) launchOffice() }
+    LaunchedEffect(doc.uri, jumpTo) { if (!fallback && (!returned || jumpTo != null)) { returned = false; launchOffice() } }
     if (fallback) {
         WebDocReader(db, doc, file, jumpTo, chromeVisible, onChrome) { onPosition(it) }
         return

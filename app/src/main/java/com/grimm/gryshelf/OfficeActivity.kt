@@ -18,6 +18,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.openpane.preview.OfficePreview
 import com.openpane.preview.OfficePreviewColors
@@ -106,7 +109,13 @@ class OfficeActivity : ComponentActivity() {
                             // progress bridge: persist position for main process
                             var restored by remember { mutableStateOf(false) }
                             LaunchedEffect(nav.count) {
-                                if (!restored && startPos > 0 && nav.count > startPos) { nav.goTo(startPos); restored = true }
+                                if (!restored && nav.count > 0) {
+                                    val target = startPos.coerceIn(0, nav.count - 1)
+                                    if (target != nav.index) nav.goTo(target)
+                                    if (target != startPos) SpikeMonitor.log(this@OfficeActivity, "office",
+                                        "bookmark target $startPos out of range, clamped to $target of ${nav.count}")
+                                    restored = true
+                                }
                             }
                             LaunchedEffect(nav.index, nav.count) {
                                 val pos = if (nav.count > 0) "${nav.index}/${nav.count}" else "${nav.index}"
@@ -127,8 +136,11 @@ class OfficeActivity : ComponentActivity() {
                         })
                 }
                 if (!chromeVisible) Box(Modifier.align(androidx.compose.ui.Alignment.TopCenter)
-                    .width(72.dp).height(24.dp)
-                    .clickable { chromeVisible = true; chromeTick++ },
+                    .width(120.dp).height(48.dp)
+                    .clickable { chromeVisible = true; chromeTick++ }
+                    .semantics {
+                        role = androidx.compose.ui.semantics.Role.Button
+                        contentDescription = "Show reader controls" },
                     contentAlignment = androidx.compose.ui.Alignment.Center) {
                     Box(Modifier.width(36.dp).height(4.dp)
                         .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
