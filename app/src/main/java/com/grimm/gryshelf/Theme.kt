@@ -2,7 +2,6 @@ package com.grimm.gryshelf
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -29,50 +28,42 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// Palette D round 2 (Director 2026-12-19): ink bg w/ slate top-depth gradient,
-// layered S1/S2 surfaces + hairline slate borders, serif display titles,
-// small-caps section labels. Amber disciplined to <=3% of pixels: progress
-// fill + active nav dot + selection ring ONLY. Everything else slate/paper.
+// AniTail Black is the only palette (Director 2026-12-19): pure black,
+// neutral greys, white text/accent; small-caps section labels. The old
+// slate/amber/paper palette is retired everywhere, viewer.html included.
 object T {
     // AniTail Black (Director 2026-12-19): pure black, neutral grey surfaces,
     // white text; covers/thumbnails and colored file icons carry the color.
+    // v0.7.5: dead tokens pruned (s3/slate/onAccent/accentDim/rChip/rCard/
+    // rHero had zero references after the v0.7.4 de-box).
     val bg = Color(0xFF000000); val s1 = Color(0xFF0A0A0B); val s2 = Color(0xFF161618)
-    // mockup AniTail exact: --ink3 #161618 (search/seg/iconbtn), --muted
-    // #A3A3A8, --faint #737378 (gryshelf-redesign-mockup.html theme vars)
-    val s3 = Color(0xFF161618); val s4 = Color(0xFF2A2A2E)
+    // mockup AniTail exact: --muted #A3A3A8, --faint #737378
+    // (gryshelf-redesign-mockup.html theme vars)
+    val s4 = Color(0xFF2A2A2E)
     val outline = Color(0xFF26262A); val outlineStrong = Color(0xFF3A3A40)
     val text = Color(0xFFFFFFFF); val text2 = Color(0xFFA3A3A8); val text3 = Color(0xFF737378)
-    val slate = Color(0xFF2A2A2E); val icon = Color(0xFFB9B9C0)
-    val accent = Color(0xFFFFFFFF); val onAccent = Color(0xFF000000)
-    val accentDim = Color(0x33FFFFFF); val danger = Color(0xFFF87171)
-    val rChip = 8.dp; val rCard = 18.dp; val rHero = 18.dp
+    val icon = Color(0xFFB9B9C0)
+    val accent = Color(0xFFFFFFFF); val danger = Color(0xFFF87171)
 }
 // Mockup tokens extracted 2026-12-19 from gryshelf-redesign-mockup.html CSS
 // (AniTail Black overrides applied). 1 CSS px = 1 dp/sp. Every screen reads
 // these constants; no screen invents its own sizes (token-extraction gate).
+// v0.7.5: unreferenced tokens pruned (boxed radii/pads the de-box retired);
+// every entry below has at least one live reference.
 object Tok {
-    val pagePad = 20.dp            // section padding 6px 20px 96px
-    val radius = 18.dp             // --radius
-    val radiusSm = 14.dp           // .search/.toolbar/.book(aniTail)
-    val radiusSeg = 13.dp          // .seg
-    val iconBtn = 38.dp; val iconBtnRadius = 12.dp; val iconBtnGlyph = 18
-    val brandMark = 34.dp; val brandMarkRadius = 10.dp
     val brandTitle = 17; val screenTitle = 20; val brandSub = 10
-    val sectionTitle = 11          // .sec-head h2, ls .14em uppercase
     val tileGap = 10.dp; val tilePadV = 12.dp; val tileLabel = 10
-    val histPad = 13.dp; val histGap = 14.dp; val histCoverW = 52.dp; val histCoverH = 74.dp
+    val histGap = 14.dp; val histCoverW = 52.dp; val histCoverH = 74.dp
     val histTitle = 14; val histMeta = 11; val progressH = 4.dp
     val libGapX = 12.dp; val libGapY = 14.dp; val coverTitle = 13
-    val segPad = 4.dp; val segBtnPadV = 8.dp; val segLabel = 12; val segRadius = 9.dp
-    val editRowPad = 13.dp; val editCoverW = 46.dp; val editCoverH = 64.dp
-    val editTitle = 14; val editMeta = 11; val editOpen = 36.dp; val editOpenRadius = 11.dp
-    val toolbarRadius = 14.dp; val toolbarPad = 7.dp; val toolBtn = 36.dp; val toolBtnRadius = 10.dp
-    val formulaRadius = 13.dp; val cellRefRadius = 8.dp; val formulaText = 13
-    val savePadH = 16.dp; val savePadV = 10.dp; val saveRadius = 12.dp; val saveLabel = 12
+    val segBtnPadV = 8.dp
+    val editCoverW = 46.dp; val editCoverH = 64.dp
+    val editTitle = 14; val editMeta = 11
+    val toolBtn = 36.dp
+    val formulaText = 13
     val editorTitle = 15; val editorSub = 10
-    val navRadius = 22.dp; val navMargin = 16.dp; val navIcon = 20; val navLabel = 10
-    val searchRadius = 14.dp; val searchPadV = 11.dp; val searchText = 13
-    val menuVisual = 30.dp; val menuGlyph = 16   // small menu, 48dp touch target kept
+    val navIcon = 20; val navLabel = 10
+    val searchPadV = 11.dp; val searchText = 13
 }
 // mockup .badge[data-t] exact (gryshelf-redesign-mockup.html)
 fun typeColor(type: String): Color = when (type) {
@@ -82,7 +73,6 @@ fun typeColor(type: String): Color = when (type) {
 }
 // legacy aliases (Readers.kt) mapped to tokens
 val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
-val Panel get() = T.s2; val Line get() = T.outline
 
 @Composable fun SerifTxt(s: String, size: Int = 20, color: Color = T.text, modifier: Modifier = Modifier, maxLines: Int = 1) {
     androidx.compose.foundation.text.BasicText(s, modifier, maxLines = maxLines,
@@ -92,7 +82,7 @@ val Panel get() = T.s2; val Line get() = T.outline
             fontFamily = androidx.compose.ui.text.font.FontFamily.SansSerif, letterSpacing = (-0.2).sp))
 }
 @Composable fun SectionLabel(s: String) {
-    // small-caps effect: uppercase + letter spacing, slate, never amber
+    // small-caps effect: uppercase + letter spacing, neutral grey
     androidx.compose.foundation.text.BasicText(s.uppercase(),
         style = androidx.compose.ui.text.TextStyle(color = T.icon, fontSize = 11.sp,
             fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp))

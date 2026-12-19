@@ -446,13 +446,18 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
     }
 }
 
-@Composable fun MenuDialog(title: String, items: List<Pair<String, () -> Unit>>, onDismiss: () -> Unit) {
+// danger labels render as red semibold words (same language as
+// WordAction danger), e.g. Delete group; everything else stays white.
+@Composable fun MenuDialog(title: String, items: List<Pair<String, () -> Unit>>,
+                          danger: Set<String> = emptySet(), onDismiss: () -> Unit) {
     DialogueWindow(title, onDismiss = onDismiss) {
         Spacer(Modifier.height(10.dp))
         Column(Modifier.verticalScroll(rememberScrollState())) {
             items.forEachIndexed { i, (label, act) ->
                 if (i > 0) Hairline()
-                Txt(label, 15, T.text, modifier = Modifier.fillMaxWidth()
+                val isDanger = label in danger
+                Txt(label, 15, if (isDanger) T.danger else T.text, bold = isDanger,
+                    modifier = Modifier.fillMaxWidth()
                     .clickable { act() }.heightIn(min = 48.dp).padding(vertical = 13.dp))
             }
         }
@@ -651,7 +656,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
             "Open" to { menuGroup = null; openGroup = grp },
             "Rename group" to { menuGroup = null; renaming = grp },
             "Delete group" to { menuGroup = null; deleting = grp }
-        )) { menuGroup = null }
+        ), danger = setOf("Delete group")) { menuGroup = null }
     }
     if (creatingGroup) NameDialog("New group", "", "Create",
         onDismiss = { creatingGroup = false }) { name ->
@@ -669,7 +674,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
     deleting?.let { grp ->
         MenuDialog("Delete group \"${grp.label}\"? Books stay in Library.", listOf(
             "Delete group" to { db.deleteGroup(grp.id); deleting = null; bump("Group deleted") }
-        )) { deleting = null }
+        ), danger = setOf("Delete group")) { deleting = null }
     }
 }
 fun progressPct(progress: String): Int {

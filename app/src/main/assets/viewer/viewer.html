@@ -2,51 +2,62 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=5">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data: blob:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <style>
-:root{--bg:#101216;--s1:#1C2129;--s2:#232B36;--slate:#46586E;--paper:#F4EFE6;--mut:#9D9B97;--amber:#E8A33D}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--paper);font-family:sans-serif}
-#bar{position:fixed;left:0;right:0;bottom:0;z-index:50;background:rgba(28,33,41,.96);padding:6px 8px calc(6px + env(safe-area-inset-bottom));transition:transform .2s}
+/* AniTail pure black (v0.7.5, matches native Theme.kt T): black ground,
+   white text, neutral greys; document pages/covers carry the color.
+   De-boxed chrome: no filled/radiused bar, panel, search field, or tabs.
+   Selection/primary = white word + 2px white underline, never a pill.
+   --mut name kept: viewer.js panel strings reference var(--mut). */
+:root{--bg:#000000;--outline:#26262A;--outlineStrong:#3A3A40;--text:#FFFFFF;--mut:#A3A3A8;--faint:#737378}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:sans-serif}
+#bar{position:fixed;left:0;right:0;bottom:0;z-index:50;background:rgba(0,0,0,.96);border-top:1px solid var(--outline);padding:6px 8px calc(6px + env(safe-area-inset-bottom));transition:transform .2s}
 #bar.hide{transform:translateY(110%)}
 .row{display:flex;align-items:center;gap:8px}
-button{min-width:48px;height:48px;border:0;border-radius:12px;background:transparent;color:var(--paper);font-size:18px}
-button:active{background:var(--s2)}button.on{color:var(--paper);box-shadow:inset 0 -2px 0 var(--amber)}
-#page{font-size:12px;color:var(--mut);min-width:64px;text-align:center}
-input[type=range]{flex:1;accent-color:var(--amber);height:48px}
-#panel{position:fixed;inset:auto 0 0 0;max-height:55vh;overflow:auto;background:var(--s1);z-index:60;border-radius:16px 16px 0 0;padding:14px;display:none}
-#panel.open{display:block}#panel a{display:block;color:var(--paper);padding:15px 8px;min-height:48px;text-decoration:none;border-bottom:1px solid var(--s2);font-size:14px}
+button{min-width:48px;height:48px;border:0;border-radius:0;background:transparent;color:var(--mut);font-size:18px}
+button:active{background:transparent;color:var(--text)}
+button.on{color:var(--text);font-weight:600;box-shadow:inset 0 -2px 0 var(--text)}
+button:focus-visible,#q:focus-visible{outline:1px solid var(--text);outline-offset:-1px}
+#page{font-size:12px;color:var(--faint);min-width:64px;text-align:center}
+input[type=range]{flex:1;accent-color:var(--text);height:48px}
+#panel{position:fixed;inset:auto 0 0 0;max-height:55vh;overflow:auto;background:var(--bg);z-index:60;border-top:1px solid var(--outline);border-radius:0;padding:14px;display:none}
+#panel.open{display:block}
+#panel b{color:var(--text)}
+#panel a{display:block;color:var(--text);padding:15px 8px;min-height:48px;text-decoration:none;border-bottom:1px solid var(--outline);font-size:14px}
+#panel a:active{color:var(--mut)}
 #searchRow{display:none;gap:6px}#searchRow.open{display:flex}
-#q{flex:1;height:48px;border-radius:12px;border:1px solid var(--slate);background:var(--bg);color:var(--paper);padding:0 12px;font-size:15px}
+#q{flex:1;height:48px;border:0;border-bottom:1px solid var(--outlineStrong);border-radius:0;background:transparent;color:var(--text);padding:0 2px;font-size:15px}
+#q::placeholder{color:var(--faint)}
 #msg{padding:28px 20px;color:var(--mut);font-size:14px;line-height:1.5}
-#doc{padding:10px 8px 120px}body.snap .pdfpage{scroll-snap-align:start}#bright{accent-color:var(--slate)}
-.pdfpage{position:relative;margin:0 auto 12px;background:#fff;box-shadow:0 2px 14px rgba(0,0,0,.5);overflow:hidden}
+#doc{padding:10px 8px 120px}body.snap .pdfpage{scroll-snap-align:start}
+.pdfpage{position:relative;margin:0 auto 12px;background:#fff;overflow:hidden}
 .pdfpage canvas{display:block;width:100%;height:100%}
 .textLayer{position:absolute;inset:0;overflow:hidden;line-height:1;text-align:initial}
 .textLayer span,.textLayer br{color:transparent;position:absolute;white-space:pre;cursor:text;transform-origin:0 0}
-.textLayer ::selection{background:rgba(232,163,61,.45)}
+.textLayer ::selection{background:rgba(163,163,168,.5)}
 body.sepia #doc{filter:sepia(.55) brightness(.96)}body.black{background:#000}body.black .pdfpage{filter:invert(.92) hue-rotate(180deg)}
 .docx-wrapper{background:transparent!important;padding:0!important}
-.docx-wrapper>section.docx{margin:0 auto 12px!important;box-shadow:0 2px 14px rgba(0,0,0,.5)}
+.docx-wrapper>section.docx{margin:0 auto 12px!important}
 table.sheet{border-collapse:collapse;background:#fff;color:#111;font-size:13px}
-table.sheet td,table.sheet th{border:1px solid #c9ced6;padding:5px 8px;white-space:nowrap}
-.tabs{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}
-.tabs button{height:48px;padding:0 14px;background:var(--s2);font-size:13px;white-space:nowrap}
-.tabs button.on{background:var(--slate);color:var(--paper)}
-mark{background:var(--amber);color:#111}
+table.sheet td,table.sheet th{border:1px solid #D4D4D8;padding:5px 8px;white-space:nowrap}
+.tabs{display:flex;gap:18px;overflow-x:auto;padding:0;border-bottom:1px solid var(--outline)}
+.tabs button{height:48px;padding:0 2px;background:transparent;color:var(--mut);font-size:13px;white-space:nowrap}
+.tabs button.on{background:transparent;color:var(--text);font-weight:600;box-shadow:inset 0 -2px 0 var(--text)}
+mark{background:var(--text);color:#000;box-shadow:inset 0 -2px 0 #000}
 </style></head><body>
 <div id="msg">Opening…</div><div id="doc"></div>
 <div id="panel"></div>
 <div id="bar">
- <div id="searchRow" class="row"><input id="q" placeholder="Search in document"><button id="qPrev" aria-label="Previous match">‹<small style="display:block;font-size:9px;color:var(--mut)">Prev</small></button><button id="qNext" aria-label="Next match">›<small style="display:block;font-size:9px;color:var(--mut)">Next</small></button><span id="qCount" style="font-size:12px;color:var(--mut)"></span></div>
+ <div id="searchRow" class="row"><input id="q" placeholder="Search in document"><button id="qPrev" aria-label="Previous match">‹<small style="display:block;font-size:9px;color:var(--faint)">Prev</small></button><button id="qNext" aria-label="Next match">›<small style="display:block;font-size:9px;color:var(--faint)">Next</small></button><span id="qCount" style="font-size:12px;color:var(--faint)"></span></div>
  <div class="row">
-  <button id="prev" aria-label="Previous">‹<small style="display:block;font-size:9px;color:var(--mut)">Prev</small></button><span id="page">–</span><button id="next" aria-label="Next">›<small style="display:block;font-size:9px;color:var(--mut)">Next</small></button>
+  <button id="prev" aria-label="Previous">‹<small style="display:block;font-size:9px;color:var(--faint)">Prev</small></button><span id="page">–</span><button id="next" aria-label="Next">›<small style="display:block;font-size:9px;color:var(--faint)">Next</small></button>
   <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Page scrubber">
  </div>
  <div class="row">
-  <button id="zOut" aria-label="Zoom out">−<small style="display:block;font-size:9px;color:var(--mut)">Zoom −</small></button><button id="zIn" aria-label="Zoom in">+<small style="display:block;font-size:9px;color:var(--mut)">Zoom +</small></button>
-  <button id="fit" aria-label="Fit width">⇔<small style="display:block;font-size:9px;color:var(--mut)">Fit</small></button><button id="searchBtn" aria-label="Search">⌕<small style="display:block;font-size:9px;color:var(--mut)">Search</small></button>
-  <button id="outlineBtn" aria-label="Contents">☰<small style="display:block;font-size:9px;color:var(--mut)">Contents</small></button><button id="themeBtn" aria-label="Theme">◐<small style="display:block;font-size:9px;color:var(--mut)">Theme</small></button>
-  <button id="rotBtn" aria-label="Rotate">⟳<small style="display:block;font-size:9px;color:var(--mut)">Rotate</small></button><button id="snapBtn" aria-label="Snap to page">▦<small style="display:block;font-size:9px;color:var(--mut)">Snap</small></button>
+  <button id="zOut" aria-label="Zoom out">−<small style="display:block;font-size:9px;color:var(--faint)">Zoom −</small></button><button id="zIn" aria-label="Zoom in">+<small style="display:block;font-size:9px;color:var(--faint)">Zoom +</small></button>
+  <button id="fit" aria-label="Fit width">⇔<small style="display:block;font-size:9px;color:var(--faint)">Fit</small></button><button id="searchBtn" aria-label="Search">⌕<small style="display:block;font-size:9px;color:var(--faint)">Search</small></button>
+  <button id="outlineBtn" aria-label="Contents">☰<small style="display:block;font-size:9px;color:var(--faint)">Contents</small></button><button id="themeBtn" aria-label="Theme">◐<small style="display:block;font-size:9px;color:var(--faint)">Theme</small></button>
+  <button id="rotBtn" aria-label="Rotate">⟳<small style="display:block;font-size:9px;color:var(--faint)">Rotate</small></button><button id="snapBtn" aria-label="Snap to page">▦<small style="display:block;font-size:9px;color:var(--faint)">Snap</small></button>
  </div>
- <div class="row"><span style="font-size:12px;color:var(--mut);padding-left:8px">☀</span><input id="bright" type="range" min="30" max="100" value="100" aria-label="Brightness"></div>
+ <div class="row"><span style="font-size:12px;color:var(--faint);padding-left:8px">☀</span><input id="bright" type="range" min="30" max="100" value="100" aria-label="Brightness"></div>
 </div>
 <script src="jszip.min.js"></script>
 <script src="docx-preview.min.js"></script>
