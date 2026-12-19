@@ -37,9 +37,11 @@ object T {
     // AniTail Black (Director 2026-12-19): pure black, neutral grey surfaces,
     // white text; covers/thumbnails and colored file icons carry the color.
     val bg = Color(0xFF000000); val s1 = Color(0xFF0A0A0B); val s2 = Color(0xFF161618)
-    val s3 = Color(0xFF1F1F22); val s4 = Color(0xFF2A2A2E)
+    // mockup AniTail exact: --ink3 #161618 (search/seg/iconbtn), --muted
+    // #A3A3A8, --faint #737378 (gryshelf-redesign-mockup.html theme vars)
+    val s3 = Color(0xFF161618); val s4 = Color(0xFF2A2A2E)
     val outline = Color(0xFF26262A); val outlineStrong = Color(0xFF3A3A40)
-    val text = Color(0xFFFFFFFF); val text2 = Color(0xFFC9C9CE); val text3 = Color(0xFF8E8E96)
+    val text = Color(0xFFFFFFFF); val text2 = Color(0xFFA3A3A8); val text3 = Color(0xFF737378)
     val slate = Color(0xFF2A2A2E); val icon = Color(0xFFB9B9C0)
     val accent = Color(0xFFFFFFFF); val onAccent = Color(0xFF000000)
     val accentDim = Color(0x33FFFFFF); val danger = Color(0xFFF87171)
@@ -72,10 +74,11 @@ object Tok {
     val searchRadius = 14.dp; val searchPadV = 11.dp; val searchText = 13
     val menuVisual = 30.dp; val menuGlyph = 16   // small menu, 48dp touch target kept
 }
+// mockup .badge[data-t] exact (gryshelf-redesign-mockup.html)
 fun typeColor(type: String): Color = when (type) {
-    "PDF" -> Color(0xFFE5484D); "DOCX" -> Color(0xFF2F6FDE); "XLSX" -> Color(0xFF1F9D55)
-    "PPTX" -> Color(0xFFF0762B); "EPUB" -> Color(0xFF8B5CF6); "MD" -> Color(0xFF3A3A40)
-    "TXT" -> Color(0xFF6E6E76); else -> Color(0xFF55555E)
+    "PDF" -> Color(0xFFD63A2F); "DOCX" -> Color(0xFF2B579A); "XLSX" -> Color(0xFF217346)
+    "PPTX" -> Color(0xFFD24726); "EPUB" -> Color(0xFF6C4AB6); "MD" -> Color(0xFF24292F)
+    "TXT" -> Color(0xFF6B7280); else -> Color(0xFF8A8F98)
 }
 // legacy aliases (Readers.kt) mapped to tokens
 val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3

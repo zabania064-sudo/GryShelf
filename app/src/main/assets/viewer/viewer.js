@@ -242,22 +242,20 @@ async function pdf(){
   $('q').addEventListener('change', search);
   $('qNext').onclick=()=>{ if(hits.length){ hitIdx=(hitIdx+1)%hits.length; goTo(hits[hitIdx]); $('qCount').textContent=(hitIdx+1)+' / '+hits.length; } };
   $('qPrev').onclick=()=>{ if(hits.length){ hitIdx=(hitIdx-1+hits.length)%hits.length; goTo(hits[hitIdx]); $('qCount').textContent=(hitIdx+1)+' / '+hits.length; } };
-  // Resize watchdog: WebView viewport changes (chrome show/hide, rotation)
-  // can clear canvas backing stores while holders stay white. Re-render the
-  // visible window on resize, and once after first layout settles.
+  // Resize watchdog (checker SEV3): WebView viewport changes (chrome
+  // show/hide, rotation) can clear canvas backing stores while the entry
+  // still reads done/connected at the same zoom+rotation, so render()'s
+  // early return would keep the white page. Force destroy+render of every
+  // visible holder (destroy removes the entry, bypassing that return).
   let resizeTimer;
   window.addEventListener('resize', ()=>{
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(()=>{
+      const visible = [];
       holders.forEach((h,i)=>{ const r=h.getBoundingClientRect();
-        if (r.bottom > -300 && r.top < innerHeight + 300) {
-          const e = rendered.get(i);
-          if (!e || !e.done || !e.canvas || !e.canvas.isConnected) {
-            if (e) destroy(i);
-            render(i);
-          }
-        }});
-      render(cur);
+        if (r.bottom > -300 && r.top < innerHeight + 300) visible.push(i); });
+      if (!visible.includes(cur)) visible.push(cur);
+      visible.forEach(i=>{ destroy(i); render(i); });
     }, 180);
   }, {passive:true});
   setPage(Math.min(startPos,total-1), total);
