@@ -108,6 +108,7 @@ fun WebDocReader(db: Db, doc: Doc, file: File, jumpTo: Int?, chromeVisible: Bool
                 }
                 override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean = true
             }
+            setBackgroundColor(android.graphics.Color.BLACK)
             loadUrl("https://gryshelf.local/viewer/viewer.html?type=${doc.type}&pos=$startPos")
         }
     }, modifier = Modifier.fillMaxSize())

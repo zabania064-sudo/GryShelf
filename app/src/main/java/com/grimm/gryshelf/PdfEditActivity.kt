@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -235,12 +236,15 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 IconBtn(GIcon.Back, "Return") { if (dirty) confirmClose = true else onClose() }
                 Column(Modifier.weight(1f)) {
-                    Txt(title + if (dirty) " •" else "", 14, Paper, bold = true, maxLines = 1)
+                    Txt(title + if (dirty) " •" else "", Tok.editorTitle, Paper, bold = true, maxLines = 1)
                 }
                 Btn(if (saving) "Saving..." else "Save", fill = dirty) { if (!saving) save(false) }
             }
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.toolbarRadius))
+                .background(T.s1).border(1.dp, T.outline, RoundedCornerShape(Tok.toolbarRadius))
+                .horizontalScroll(rememberScrollState()).padding(Tok.toolbarPad),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 for (m in listOf("Note", "Ink", "Highlight", "Sign", "Form")) {
                     Btn(m, fill = mode == m) { mode = m }
                 }

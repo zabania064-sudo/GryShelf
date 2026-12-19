@@ -43,7 +43,34 @@ object T {
     val slate = Color(0xFF2A2A2E); val icon = Color(0xFFB9B9C0)
     val accent = Color(0xFFFFFFFF); val onAccent = Color(0xFF000000)
     val accentDim = Color(0x33FFFFFF); val danger = Color(0xFFF87171)
-    val rChip = 8.dp; val rCard = 12.dp; val rHero = 16.dp
+    val rChip = 8.dp; val rCard = 18.dp; val rHero = 18.dp
+}
+// Mockup tokens extracted 2026-12-19 from gryshelf-redesign-mockup.html CSS
+// (AniTail Black overrides applied). 1 CSS px = 1 dp/sp. Every screen reads
+// these constants; no screen invents its own sizes (token-extraction gate).
+object Tok {
+    val pagePad = 20.dp            // section padding 6px 20px 96px
+    val radius = 18.dp             // --radius
+    val radiusSm = 14.dp           // .search/.toolbar/.book(aniTail)
+    val radiusSeg = 13.dp          // .seg
+    val iconBtn = 38.dp; val iconBtnRadius = 12.dp; val iconBtnGlyph = 18
+    val brandMark = 34.dp; val brandMarkRadius = 10.dp
+    val brandTitle = 17; val screenTitle = 20; val brandSub = 10
+    val sectionTitle = 11          // .sec-head h2, ls .14em uppercase
+    val tileGap = 10.dp; val tilePadV = 12.dp; val tileLabel = 10
+    val histPad = 13.dp; val histGap = 14.dp; val histCoverW = 52.dp; val histCoverH = 74.dp
+    val histTitle = 14; val histMeta = 11; val progressH = 4.dp
+    val libGapX = 12.dp; val libGapY = 14.dp; val coverTitle = 13
+    val segPad = 4.dp; val segBtnPadV = 8.dp; val segLabel = 12; val segRadius = 9.dp
+    val editRowPad = 13.dp; val editCoverW = 46.dp; val editCoverH = 64.dp
+    val editTitle = 14; val editMeta = 11; val editOpen = 36.dp; val editOpenRadius = 11.dp
+    val toolbarRadius = 14.dp; val toolbarPad = 7.dp; val toolBtn = 36.dp; val toolBtnRadius = 10.dp
+    val formulaRadius = 13.dp; val cellRefRadius = 8.dp; val formulaText = 13
+    val savePadH = 16.dp; val savePadV = 10.dp; val saveRadius = 12.dp; val saveLabel = 12
+    val editorTitle = 15; val editorSub = 10
+    val navRadius = 22.dp; val navMargin = 16.dp; val navIcon = 20; val navLabel = 10
+    val searchRadius = 14.dp; val searchPadV = 11.dp; val searchText = 13
+    val menuVisual = 30.dp; val menuGlyph = 16   // small menu, 48dp touch target kept
 }
 fun typeColor(type: String): Color = when (type) {
     "PDF" -> Color(0xFFE5484D); "DOCX" -> Color(0xFF2F6FDE); "XLSX" -> Color(0xFF1F9D55)
@@ -59,13 +86,13 @@ val Panel get() = T.s2; val Line get() = T.outline
         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
         style = androidx.compose.ui.text.TextStyle(color = color, fontSize = size.sp,
             lineHeight = (size * 1.25).sp, fontWeight = FontWeight.SemiBold,
-            fontFamily = androidx.compose.ui.text.font.FontFamily.Serif))
+            fontFamily = androidx.compose.ui.text.font.FontFamily.SansSerif, letterSpacing = (-0.2).sp))
 }
 @Composable fun SectionLabel(s: String) {
     // small-caps effect: uppercase + letter spacing, slate, never amber
     androidx.compose.foundation.text.BasicText(s.uppercase(),
         style = androidx.compose.ui.text.TextStyle(color = T.icon, fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold, letterSpacing = 2.2.sp))
+            fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp))
 }
 @Composable fun pressScale(): Pair<MutableInteractionSource, Float> {
     val src = remember { MutableInteractionSource() }
@@ -75,21 +102,24 @@ val Panel get() = T.s2; val Line get() = T.outline
 
 @Composable fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
     val (src, scale) = pressScale()
-    Box(Modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(999.dp)).background(if (selected) T.s4 else T.s1)
-        .border(1.dp, if (selected) T.outlineStrong else T.outline, RoundedCornerShape(999.dp))
+    // .seg button: pad 8, radius 9, 12px/650; on = slate fill (AniTail #333338)
+    Box(Modifier.fillMaxWidth().heightIn(min = 40.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(Tok.segRadius)).background(if (selected) Color(0xFF333338) else Color.Transparent)
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Tab; this.selected = selected }
-        .padding(horizontal = 16.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (selected) { Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp)).background(T.accent)); Spacer(Modifier.width(7.dp)) }
-            Txt(label, 13, if (selected) T.text else T.text2, bold = selected)
-        }
+        .padding(horizontal = 14.dp, vertical = Tok.segBtnPadV), contentAlignment = Alignment.Center) {
+        Txt(label, Tok.segLabel, if (selected) T.text else T.text2, bold = selected)
     }
 }
 
+@Composable fun SegRow(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
+    Row(modifier.clip(RoundedCornerShape(Tok.radiusSeg)).background(T.s3)
+        .border(1.dp, T.outline, RoundedCornerShape(Tok.radiusSeg))
+        .padding(Tok.segPad), horizontalArrangement = Arrangement.spacedBy(4.dp), content = content)
+}
+
 @Composable fun ProgressBar(pct: Int, modifier: Modifier = Modifier) {
-    Box(modifier.fillMaxWidth().height(4.dp).semantics { contentDescription = "Progress $pct percent" }.clip(RoundedCornerShape(999.dp)).background(T.s4)) {
+    Box(modifier.fillMaxWidth().height(Tok.progressH).semantics { contentDescription = "Progress $pct percent" }.clip(RoundedCornerShape(999.dp)).background(T.s4)) {
         if (pct > 0) Box(Modifier.fillMaxWidth(pct.coerceIn(0, 100) / 100f).fillMaxHeight()
             .clip(RoundedCornerShape(999.dp)).background(T.accent))
     }
@@ -99,11 +129,16 @@ fun typeIcon(type: String): GIcon = when (type) {
     "EPUB" -> GIcon.Book; "XLSX" -> GIcon.Sheet; "PPTX" -> GIcon.Slide
     "TXT", "MD" -> GIcon.Text; else -> GIcon.Doc
 }
-@Composable fun TypeBadge(type: String) {
-    // WPS-style colored page badge, drawn, no trademark logos
-    Box(Modifier.size(48.dp, 60.dp).clip(RoundedCornerShape(6.dp)).background(typeColor(type))) {
+@Composable fun TypeBadge(type: String, compact: Boolean = false,
+                           w: androidx.compose.ui.unit.Dp = 48.dp,
+                           h: androidx.compose.ui.unit.Dp = 60.dp) {
+    // WPS-style colored page badge, drawn, no trademark logos.
+    // compact = icon only: the tile/row label carries the type name once.
+    Box(Modifier.size(w, h).clip(RoundedCornerShape(6.dp)).background(typeColor(type))) {
         Box(Modifier.align(Alignment.TopEnd).size(12.dp).background(Color(0x55FFFFFF)))
-        Column(Modifier.fillMaxSize().padding(vertical = 7.dp),
+        if (compact) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(typeIcon(type), Color.White, 20)
+        } else Column(Modifier.fillMaxSize().padding(vertical = 7.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween) {
             Icon(typeIcon(type), Color.White, 22)
@@ -113,22 +148,27 @@ fun typeIcon(type: String): GIcon = when (type) {
 }
 @Composable fun IconBtn(kind: GIcon, desc: String, tint: Color = T.text2, onClick: () -> Unit) {
     val (src, scale) = pressScale()
-    Column(Modifier.widthIn(min=48.dp).heightIn(min=48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(12.dp))
+    Box(Modifier.size(48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
         .clickable(interactionSource = src, indication = null) { onClick() }
-        .semantics { role = Role.Button; contentDescription = desc }
-        .padding(horizontal=4.dp, vertical=4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(kind, tint, 20); Txt(desc, 9, tint, maxLines=1)
+        .semantics { role = Role.Button; contentDescription = desc },
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(Tok.iconBtn).clip(RoundedCornerShape(Tok.iconBtnRadius))
+            .background(T.s3).border(1.dp, T.outline, RoundedCornerShape(Tok.iconBtnRadius)),
+            contentAlignment = Alignment.Center) {
+            Icon(kind, tint, Tok.iconBtnGlyph)
+        }
     }
 }
 
 @Composable fun MenuBtn(desc: String, onClick: () -> Unit) {
     // visible equivalent of long-press menus (HCI: no hidden-only actions)
-    Box(Modifier.size(48.dp).clip(RoundedCornerShape(999.dp)).background(Color(0xB3000000))
-        .clickable { onClick() }
+    Box(Modifier.size(48.dp).clickable { onClick() }
         .semantics { role = Role.Button; contentDescription = desc },
-        contentAlignment = Alignment.Center) { Icon(GIcon.More, T.text, 22) }
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(Tok.menuVisual).clip(RoundedCornerShape(999.dp))
+            .background(Color(0x99000000)),
+            contentAlignment = Alignment.Center) { Icon(GIcon.More, T.text, Tok.menuGlyph) }
+    }
 }
 
 @Composable fun EmptyState(title: String, body: String, action: String? = null, onAction: (() -> Unit)? = null) {
@@ -180,9 +220,29 @@ enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chev
             GIcon.Close -> { line(6f to 6f,18f to 18f); line(18f to 6f,6f to 18f) }
             GIcon.Minus -> line(5f to 12f,19f to 12f)
             GIcon.More -> { drawCircle(color, w*0.055f, p(12f,5f)); drawCircle(color, w*0.055f, p(12f,12f)); drawCircle(color, w*0.055f, p(12f,19f)) }
-            GIcon.Gear -> { drawCircle(color, w*0.16f, p(12f,12f), style=stroke)
-                line(12f to 3f,12f to 6f); line(12f to 18f,12f to 21f); line(3f to 12f,6f to 12f); line(18f to 12f,21f to 12f)
-                line(5.6f to 5.6f,7.8f to 7.8f); line(16.2f to 16.2f,18.4f to 18.4f); line(18.4f to 5.6f,16.2f to 7.8f); line(7.8f to 16.2f,5.6f to 18.4f) }
+            GIcon.Gear -> {
+                // cog: 8 filled teeth around a ring with a punched center hole
+                val cog = Path().apply {
+                    fillType = androidx.compose.ui.graphics.PathFillType.EvenOdd
+                    val cx = w / 2f; val cy = h / 2f
+                    val rOut = w * 0.46f; val rValley = w * 0.35f
+                    for (i in 0 until 8) {
+                        val a = i * Math.PI / 4.0
+                        val pts = listOf(
+                            a - 0.30 to rValley, a - 0.16 to rOut,
+                            a + 0.16 to rOut, a + 0.30 to rValley)
+                        for ((ang, r) in pts) {
+                            val x = cx + (r * kotlin.math.cos(ang)).toFloat()
+                            val y = cy + (r * kotlin.math.sin(ang)).toFloat()
+                            if (i == 0 && ang == pts[0].first) moveTo(x, y) else lineTo(x, y)
+                        }
+                    }
+                    close()
+                    addOval(androidx.compose.ui.geometry.Rect(
+                        cx - w * 0.17f, cy - h * 0.17f, cx + w * 0.17f, cy + h * 0.17f))
+                }
+                drawPath(cog, color)
+            }
             GIcon.Pencil, GIcon.Edit -> { line(16.5f to 4.5f,19.5f to 7.5f,8f to 19f,4f to 20f,5f to 16f, close=true); line(14.5f to 6.5f,17.5f to 9.5f) }
         }
     }

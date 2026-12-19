@@ -112,15 +112,17 @@ sealed class Screen {
         .clip(RoundedCornerShape(12.dp)).background(if (fill) T.text else T.s2).border(1.dp, if (fill) T.text else T.outline, RoundedCornerShape(12.dp))
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Button }
-        .padding(horizontal = 18.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
-        Txt(label, 14, if (fill) T.bg else T.text, bold = true)
+        .padding(horizontal = 16.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+        Txt(label, 13, if (fill) T.bg else T.text, bold = true)
     }
 }
 @Composable fun Field(value: String, hint: String, modifier: Modifier = Modifier, minLines: Int = 1, onChange: (String) -> Unit) {
-    Box(modifier.heightIn(min = 52.dp).clip(RoundedCornerShape(12.dp)).background(T.s3).padding(14.dp)) {
-        if (value.isEmpty()) Txt(hint, 14, Dim)
-        BasicTextField(value, onChange, Modifier.fillMaxWidth().heightIn(min = (minLines * 22).dp),
-            textStyle = TextStyle(color = Paper, fontSize = 15.sp))
+    Box(modifier.heightIn(min = 46.dp).clip(RoundedCornerShape(Tok.searchRadius)).background(T.s3)
+        .border(1.dp, T.outline, RoundedCornerShape(Tok.searchRadius))
+        .padding(horizontal = 14.dp, vertical = Tok.searchPadV)) {
+        if (value.isEmpty()) Txt(hint, Tok.searchText, Dim)
+        BasicTextField(value, onChange, Modifier.fillMaxWidth().heightIn(min = (minLines * 20).dp),
+            textStyle = TextStyle(color = Paper, fontSize = Tok.searchText.sp))
     }
 }
 
@@ -222,7 +224,7 @@ fun App(db: Db, viewUri: String?) {
             is Screen.TypeList -> Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconBtn(GIcon.Back, "Back") { screen = Screen.Tabs }
-                    Spacer(Modifier.width(8.dp)); TypeBadge(s.type); Spacer(Modifier.width(12.dp)); SerifTxt(s.type, 18, T.text)
+                    Spacer(Modifier.width(8.dp)); TypeBadge(s.type, compact = true, w = 34.dp, h = 42.dp); Spacer(Modifier.width(12.dp)); SerifTxt(s.type, Tok.screenTitle, T.text)
                 }
                 Spacer(Modifier.height(12.dp))
                 val docs = remember(refresh, s.type) { db.byType(s.type) }
@@ -242,21 +244,29 @@ fun App(db: Db, viewUri: String?) {
                             db.touch(d.uri); screen = Screen.Editor(d) })
                     }
                 }
-                if (!librarySelecting) Row(Modifier.fillMaxWidth().background(T.s1).border(1.dp, T.outline).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                if (!librarySelecting) Box(Modifier.fillMaxWidth()
+                    .padding(horizontal = Tok.navMargin, vertical = 10.dp)) {
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.navRadius))
+                        .background(Color(0xF50A0A0B)).border(1.dp, T.outline, RoundedCornerShape(Tok.navRadius))
+                        .padding(horizontal = 6.dp, vertical = 8.dp)) {
                     val tabs = listOf("Home" to GIcon.Home, "Library" to GIcon.Book, "Editing" to GIcon.Pencil)
                     tabs.forEachIndexed { i, (label, icon) ->
                         val sel = tab == i
-                        Column(Modifier.weight(1f).heightIn(min = 56.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (sel) T.s4 else Color.Transparent)
+                        Column(Modifier.weight(1f)
+                            .clip(RoundedCornerShape(15.dp))
+                            .background(if (sel) Color(0xFF2E2E33) else Color.Transparent)
                             .clickable { tab = i }
                             .semantics { role = Role.Tab; selected = sel }
-                            .padding(vertical = 8.dp),
+                            .padding(vertical = 7.dp),
                             horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(icon, if (sel) T.text else T.text3, 24)
-                            Spacer(Modifier.height(4.dp))
-                            Txt(label, 11, if (sel) T.text else T.text3, bold = sel)
+                            Icon(icon, if (sel) T.text else T.text3, Tok.navIcon)
+                            Spacer(Modifier.height(3.dp))
+                            Txt(label, Tok.navLabel, if (sel) T.text else T.text3, bold = sel)
+                            Spacer(Modifier.height(2.dp))
+                            Box(Modifier.size(4.dp).clip(RoundedCornerShape(999.dp))
+                                .background(if (sel) T.text else Color.Transparent))
                         }
+                    }
                     }
                 }
             }
@@ -289,37 +299,31 @@ fun timeAgo(t: Long): String {
 @Composable fun DocRow(d: Doc, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
     val (src, scale) = pressScale()
     Row(Modifier.fillMaxWidth().graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(12.dp)).background(T.s1).border(1.dp, T.outline, RoundedCornerShape(12.dp))
+        .clip(RoundedCornerShape(Tok.radius)).background(T.s1).border(1.dp, T.outline, RoundedCornerShape(Tok.radius))
         .combinedClickable(interactionSource = src, indication = null,
             onClick = onClick, onLongClick = onLongClick)
-        .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-        // cover spine detail
-        Box(Modifier.width(3.dp).height(68.dp).clip(RoundedCornerShape(2.dp)).background(T.s4))
-        Spacer(Modifier.width(10.dp))
+        .padding(Tok.histPad), verticalAlignment = Alignment.CenterVertically) {
         val ctx2 = LocalContext.current
         val thumbPath by produceState(d.coverPath, d.uri, d.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, d) } }
         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 160) }
         // thumbnail always when one exists; badge only as no-thumbnail fallback
         if (bmp != null) Image(bmp.asImageBitmap(), d.displayTitle,
-            Modifier.size(48.dp, 68.dp).clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
-        else TypeBadge(d.type)
-        Spacer(Modifier.width(14.dp))
+            Modifier.size(Tok.histCoverW, Tok.histCoverH).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+        else TypeBadge(d.type, compact = true, w = Tok.histCoverW, h = Tok.histCoverH)
+        Spacer(Modifier.width(Tok.histGap))
         Column(Modifier.weight(1f)) {
-            SerifTxt(d.displayTitle, 16, T.text, maxLines = 1)
-            Spacer(Modifier.height(2.dp))
-            Txt(progressLabel(d), 12, T.text2, maxLines = 1)
+            SerifTxt(d.displayTitle, Tok.histTitle, T.text, maxLines = 1)
+            Spacer(Modifier.height(3.dp))
+            Txt(progressLabel(d), Tok.histMeta, T.text3, maxLines = 1)
             val pct = progressPct(d.progress)
             if (pct > 0) {
-            Spacer(Modifier.height(10.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                ProgressBar(pct, Modifier.weight(1f))
-                Spacer(Modifier.width(10.dp))
-                Txt("$pct%", 12, T.text2, bold = true)
-            }
+                // single progress indicator: bar only, no percent text
+                Spacer(Modifier.height(7.dp))
+                ProgressBar(pct)
             }
         }
     }
-    Spacer(Modifier.height(8.dp))
+    Spacer(Modifier.height(10.dp))
 }
 fun fmtSize(n: Long): String = when {
     n <= 0 -> ""; n < 1024 -> "$n B"; n < 1024 * 1024 -> "${n / 1024} KB"
@@ -332,36 +336,45 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
     val recent = remember(refresh) { db.recent() }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                SerifTxt("GryShelf", 24, T.text)
+            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(Tok.brandMark).clip(RoundedCornerShape(Tok.brandMarkRadius))
+                    .background(Color(0xFF2E2E33)), contentAlignment = Alignment.Center) {
+                    Icon(GIcon.Book, T.text, 18)
+                }
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    SerifTxt("GryShelf", Tok.brandTitle, T.text)
+                    Txt("YOUR SHELF", Tok.brandSub, T.text3, bold = true)
+                }
                 Spacer(Modifier.weight(1f))
                 IconBtn(GIcon.Refresh, "Rescan") { onRescan() }
                 IconBtn(GIcon.Gear, "Settings") { onSettings() }
             }
-            if (status.isNotBlank()) Txt(status, 12, T.text2)
-            Spacer(Modifier.height(18.dp))
+            if (status.isNotBlank()) Txt(status, 11, T.text3)
+            Spacer(Modifier.height(14.dp))
             // doc-type grid on top (Director swap), colored file icons
             DOC_TYPES.chunked(4).forEach { row ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tok.tileGap)) {
                     row.forEach { t ->
-                        Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(T.s2)
-                            .border(1.dp, T.outline, RoundedCornerShape(12.dp))
+                        Column(Modifier.weight(1f).clip(RoundedCornerShape(Tok.radius)).background(T.s1)
+                            .border(1.dp, T.outline, RoundedCornerShape(Tok.radius))
                             .clickable { onType(t) }
-                            .semantics { role = Role.Button }
-                            .padding(vertical = 12.dp),
+                            .semantics { role = Role.Button; contentDescription = "$t files" }
+                            .padding(vertical = Tok.tilePadV),
                             horizontalAlignment = Alignment.CenterHorizontally) {
-                            TypeBadge(t)
-                            Spacer(Modifier.height(6.dp))
-                            Txt(t, 11, T.text2, bold = true)
+                            // icon-only badge: type name appears once, as the tile label
+                            TypeBadge(t, compact = true, w = 34.dp, h = 42.dp)
+                            Spacer(Modifier.height(7.dp))
+                            Txt(t, Tok.tileLabel, T.text2, bold = true)
                         }
                     }
                     repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(Tok.tileGap))
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
             SectionLabel("History")
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
             if (recent.isEmpty()) Txt("Nothing read yet.", 14, T.text2)
         }
         items(recent) { d -> DocRow(d) { onDoc(d) } }
@@ -406,9 +419,9 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
         val ctx2 = LocalContext.current
         val thumbPath by produceState(b.coverPath, b.uri, b.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, b) } }
         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
-        Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp))
+        Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(Tok.radiusSm))
             .background(T.s2).border(if (selected) 2.dp else 1.dp,
-                if (selected) T.text else T.outline, RoundedCornerShape(12.dp))) {
+                if (selected) T.text else T.outline, RoundedCornerShape(Tok.radiusSm))) {
             // thumbnail ALWAYS when one exists, incl. inside groups
             if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
                 Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -419,8 +432,8 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
             if (bmp != null) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
                 .background(androidx.compose.ui.graphics.Brush.verticalGradient(
                     listOf(Color.Transparent, Color(0xE6000000))))
-                .padding(horizontal = 8.dp, vertical = 8.dp)) {
-                Txt(b.displayTitle, 12, T.text, bold = true, maxLines = 2)
+                .padding(horizontal = 12.dp, vertical = 12.dp)) {
+                Txt(b.displayTitle, Tok.coverTitle, T.text, bold = true, maxLines = 2)
             }
             val pct = progressPct(b.progress)
             if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
@@ -439,10 +452,7 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
                 Icon(GIcon.Check, T.text, 14)
             }
         }
-        Spacer(Modifier.height(8.dp))
-        SerifTxt(b.displayTitle, 14, T.text, maxLines = 2)
-        Txt(listOf(b.author, b.type, if (progressPct(b.progress) > 0) "${progressPct(b.progress)}%" else "")
-            .filter { it.isNotBlank() }.joinToString("  ·  "), 11, T.text3, maxLines = 1)
+        // title lives on the cover overlay only (AniTail); nothing below
     }
 }
 
@@ -520,15 +530,15 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconBtn(GIcon.Back, "Back") { openGroup = null }
                 Column(Modifier.weight(1f)) {
-                    SerifTxt(g.label, 20, T.text, maxLines = 1)
+                    SerifTxt(g.label, Tok.screenTitle, T.text, maxLines = 1)
                     Txt("${gdocs.size} book${if (gdocs.size == 1) "" else "s"}", 12, T.text2)
                 }
                 IconBtn(GIcon.Plus, "Add books") { onAdd() }
             }
             Spacer(Modifier.height(14.dp))
             if (gdocs.isEmpty()) EmptyState("No books in this group yet", "")
-            LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            LazyVerticalGrid(GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(Tok.libGapX),
+                verticalArrangement = Arrangement.spacedBy(Tok.libGapY)) {
                 items(gdocs) { b -> BookCard(b,
                     onLongClick = { selecting = true; selected = setOf(b.uri) },
                     selected = b.uri in selected, selecting = selecting,
@@ -538,21 +548,23 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
         }
     } else Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            SerifTxt("Library", 22, T.text)
+            SerifTxt("Library", Tok.screenTitle, T.text)
             Spacer(Modifier.weight(1f))
             if (tab == "Groups") IconBtn(GIcon.Plus, "New group") { creatingGroup = true }
             IconBtn(GIcon.Plus, "Add books") { onAdd() }
         }
         if (status.isNotBlank()) Txt(status, 12, T.text2)
         Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("All", "Groups").forEach { f -> Chip(f, tab == f) { tab = f } }
+        SegRow(Modifier.fillMaxWidth()) {
+            listOf("All", "Groups").forEach { f ->
+                Box(Modifier.weight(1f)) { Chip(f, tab == f) { tab = f } }
+            }
         }
         Spacer(Modifier.height(16.dp))
         if (tab == "All") {
             if (books.isEmpty()) EmptyState("No books here yet", "")
-            LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            LazyVerticalGrid(GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(Tok.libGapX),
+                verticalArrangement = Arrangement.spacedBy(Tok.libGapY)) {
                 items(books) { b -> BookCard(b,
                     onLongClick = { selecting = true; selected = setOf(b.uri) },
                     selected = b.uri in selected, selecting = selecting,
@@ -561,8 +573,8 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
             }
         } else {
             if (groups.isEmpty()) EmptyState("No groups yet", "", "New group") { creatingGroup = true }
-            LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            LazyVerticalGrid(GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(Tok.libGapX),
+                verticalArrangement = Arrangement.spacedBy(Tok.libGapY)) {
                 items(groups) { grp ->
                     Column(Modifier.combinedClickable(onClick = { openGroup = grp },
                         onLongClick = { menuGroup = grp })) {
@@ -570,8 +582,8 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                         val thumbPath by produceState("", grp.coverUri, localRefresh) {
                             value = if (cover == null) "" else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx, cover) } }
                         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
-                        Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp))
-                            .background(T.s2).border(1.dp, T.outline, RoundedCornerShape(12.dp))) {
+                        Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(Tok.radiusSm))
+                            .background(T.s2).border(1.dp, T.outline, RoundedCornerShape(Tok.radiusSm))) {
                             // group cover = first book added, thumbnail always when it exists
                             if (bmp != null) Image(bmp.asImageBitmap(), grp.label,
                                 Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -582,7 +594,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                             Box(Modifier.align(Alignment.TopEnd)) { MenuBtn("Group options") { menuGroup = grp } }
                         }
                         Spacer(Modifier.height(8.dp))
-                        SerifTxt(grp.label, 14, T.text, maxLines = 2)
+                        SerifTxt(grp.label, 13, T.text, maxLines = 2)
                         Txt("${grp.count} book${if (grp.count == 1) "" else "s"}", 11, T.text3)
                     }
                 }
@@ -812,44 +824,55 @@ fun EditingTab(db: Db, refresh: Int, onEdit: (Doc) -> Unit) {
             it.displayTitle.contains(query, true) || it.name.contains(query, true) }
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            SerifTxt("Editing", 22, T.text)
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                SerifTxt("Editing", Tok.screenTitle, T.text)
+                Txt("${docs.size} $type", Tok.editorSub, T.text3, bold = true)
+            }
             Spacer(Modifier.weight(1f))
             IconBtn(GIcon.Search, "Search $type") { searchOpen = !searchOpen; if (!searchOpen) query = "" }
         }
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Spacer(Modifier.height(10.dp))
+        SegRow(Modifier.fillMaxWidth()) {
             listOf("DOCX", "XLSX", "PDF").forEach { t ->
-                Chip(t, type == t) { type = t; query = "" }
+                Box(Modifier.weight(1f)) { Chip(t, type == t) { type = t; query = "" } }
             }
         }
         if (searchOpen) {
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
             Field(query, "Search $type", Modifier.fillMaxWidth()) { query = it }
         }
-        Spacer(Modifier.height(12.dp))
-        Txt("${docs.size} $type", 12, T.text3)
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(14.dp))
         if (docs.isEmpty()) EmptyState("No $type files", "")
         LazyColumn(Modifier.fillMaxSize()) {
             items(docs) { d ->
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s2)
-                    .border(1.dp, T.outline, RoundedCornerShape(12.dp))
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.radius)).background(T.s1)
+                    .border(1.dp, T.outline, RoundedCornerShape(Tok.radius))
                     .clickable { onEdit(d) }
-                    .semantics { role = Role.Button }
-                    .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TypeBadge(d.type)
-                    Spacer(Modifier.width(14.dp))
+                    .semantics { role = Role.Button; contentDescription = "Edit ${d.displayTitle}" }
+                    .padding(Tok.editRowPad), verticalAlignment = Alignment.CenterVertically) {
+                    val ctx3 = LocalContext.current
+                    val tp by produceState(d.coverPath, d.uri, d.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx3, d) } }
+                    val tb = remember(tp) { decodeSampled(tp, 160) }
+                    if (tb != null) Image(tb.asImageBitmap(), d.displayTitle,
+                        Modifier.size(Tok.editCoverW, Tok.editCoverH).clip(RoundedCornerShape(8.dp)),
+                        contentScale = ContentScale.Crop)
+                    else TypeBadge(d.type, compact = true, w = Tok.editCoverW, h = Tok.editCoverH)
+                    Spacer(Modifier.width(Tok.histGap))
                     Column(Modifier.weight(1f)) {
-                        SerifTxt(d.displayTitle, 16, T.text, maxLines = 1)
-                        Txt(listOf(d.type, fmtSize(d.size),
+                        SerifTxt(d.displayTitle, Tok.editTitle, T.text, maxLines = 1)
+                        Spacer(Modifier.height(3.dp))
+                        Txt(listOf(fmtSize(d.size),
                             if (d.mtime > 0) timeAgo(d.mtime) else "")
                             .filter { it.isNotBlank() }.joinToString("  ·  "),
-                            12, T.text2, maxLines = 1)
+                            Tok.editMeta, T.text3, maxLines = 1)
                     }
-                    Icon(GIcon.Pencil, T.icon, 20)
+                    Box(Modifier.size(Tok.editOpen).clip(RoundedCornerShape(Tok.editOpenRadius))
+                        .background(Color(0xFF2E2E33)), contentAlignment = Alignment.Center) {
+                        Icon(GIcon.Pencil, T.text2, 16)
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
             }
         }
     }
@@ -926,7 +949,7 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         .verticalScroll(rememberScrollState())) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconBtn(GIcon.Back, "Back") { onBack() }
-            Spacer(Modifier.width(8.dp)); SerifTxt("Settings", 22, T.text)
+            Spacer(Modifier.width(8.dp)); SerifTxt("Settings", Tok.screenTitle, T.text)
         }
         Spacer(Modifier.height(22.dp))
         SectionLabel("Appearance")

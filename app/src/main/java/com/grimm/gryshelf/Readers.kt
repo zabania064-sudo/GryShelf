@@ -159,7 +159,8 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
         when {
             error.isNotBlank() -> Txt(error, 14, Dim)
             file == null -> Txt("Opening...", 14, Dim)
-            else -> key(jumpKey, doc.type) { when (doc.type) {
+            else -> Box(Modifier.weight(1f).fillMaxWidth()) {
+              key(jumpKey, doc.type) { when (doc.type) {
                 "DOCX", "XLSX", "PPTX" -> {
                     val parsed = Uri.parse(doc.uri)
                     val officeFile = if (parsed.scheme == "file" && parsed.path != null) File(parsed.path!!) else file!!
@@ -172,7 +173,8 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
                     onScrollHide = { chromeVisible = false }) { position = it }
                 else -> TextReader(db, doc, file!!,
                     onScrollHide = { chromeVisible = false }) { position = it }
-            } }
+              } }
+            }
         }
       }
       if (!chromeVisible) Box(Modifier.align(Alignment.TopCenter).width(120.dp).height(48.dp)

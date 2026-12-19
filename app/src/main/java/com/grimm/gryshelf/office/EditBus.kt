@@ -87,12 +87,12 @@ object EditBus {
 
     // ---- commands (all hop to LOK thread) ----
     fun uno(command: String, args: String? = null) {
-        val doc = document ?: return
+        val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post { doc.uno(command, args) }
         if (command !in READ_ONLY_UNO) dirty = true
     }
     fun typeText(text: String) {
-        val doc = document ?: return
+        val doc = document ?: run { status = "Still opening document..."; return }
         if (text.isEmpty()) return
         OfficeRenderer.post {
             if (text.length > 24) doc.pasteText(text)
@@ -101,12 +101,12 @@ object EditBus {
         dirty = true
     }
     fun key(keyCode: Int, charCode: Int = 0) {
-        val doc = document ?: return
+        val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post { doc.key(keyCode, charCode) }
         dirty = true
     }
     fun pasteClipboard(text: String) {
-        val doc = document ?: return
+        val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post { doc.pasteText(text) }
         dirty = true
     }
@@ -116,7 +116,7 @@ object EditBus {
     }
     // XLSX formula bar commit: paste into selected cell, then Enter.
     fun commitCell(text: String) {
-        val doc = document ?: return
+        val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post {
             doc.pasteText(text)
             doc.key(KEY_RETURN, '\n'.code)
@@ -127,11 +127,12 @@ object EditBus {
         val doc = document ?: run { onDone(false, "Document not ready"); return }
         saving = true
         OfficeRenderer.post {
+            var saveErr = ""
             val ok = try { doc.saveAs(temp, formatExt); temp.isFile && temp.length() > 0 }
-                catch (t: Throwable) { false }
+                catch (t: Throwable) { saveErr = "${t.javaClass.simpleName}: ${t.message}"; false }
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 saving = false
-                onDone(ok, if (ok) "" else "Save failed in engine")
+                onDone(ok, if (ok) "" else "Save failed in engine" + if (saveErr.isBlank()) "" else " ($saveErr)")
             }
         }
     }

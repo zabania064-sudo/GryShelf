@@ -242,8 +242,27 @@ async function pdf(){
   $('q').addEventListener('change', search);
   $('qNext').onclick=()=>{ if(hits.length){ hitIdx=(hitIdx+1)%hits.length; goTo(hits[hitIdx]); $('qCount').textContent=(hitIdx+1)+' / '+hits.length; } };
   $('qPrev').onclick=()=>{ if(hits.length){ hitIdx=(hitIdx-1+hits.length)%hits.length; goTo(hits[hitIdx]); $('qCount').textContent=(hitIdx+1)+' / '+hits.length; } };
+  // Resize watchdog: WebView viewport changes (chrome show/hide, rotation)
+  // can clear canvas backing stores while holders stay white. Re-render the
+  // visible window on resize, and once after first layout settles.
+  let resizeTimer;
+  window.addEventListener('resize', ()=>{
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(()=>{
+      holders.forEach((h,i)=>{ const r=h.getBoundingClientRect();
+        if (r.bottom > -300 && r.top < innerHeight + 300) {
+          const e = rendered.get(i);
+          if (!e || !e.done || !e.canvas || !e.canvas.isConnected) {
+            if (e) destroy(i);
+            render(i);
+          }
+        }});
+      render(cur);
+    }, 180);
+  }, {passive:true});
   setPage(Math.min(startPos,total-1), total);
   if(startPos>0) setTimeout(()=>goTo(startPos), 60); else render(0);
+  setTimeout(()=>{ render(cur); if (cur+1<total) render(cur+1); }, 600);
 }
 
 async function openDocx(){
