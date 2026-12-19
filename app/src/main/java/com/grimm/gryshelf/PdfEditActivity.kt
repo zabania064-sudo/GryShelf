@@ -240,10 +240,10 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 }
                 Btn(if (saving) "Saving..." else "Save", fill = dirty) { if (!saving) save(false) }
             }
-            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.toolbarRadius))
-                .background(T.s1).border(1.dp, T.outline, RoundedCornerShape(Tok.toolbarRadius))
-                .horizontalScroll(rememberScrollState()).padding(Tok.toolbarPad),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Hairline()
+            Row(Modifier.fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 for (m in listOf("Note", "Ink", "Highlight", "Sign", "Form")) {
                     Btn(m, fill = mode == m) { mode = m }
@@ -254,6 +254,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 Btn("Next") { if (page + 1 < count) page++ }
                 if (pending.isNotEmpty()) Btn("Undo mark") { pending = pending.dropLast(1) }
             }
+            Hairline()
             Txt(msg, 12, T.text2)
             Spacer(Modifier.height(6.dp))
             if (mode == "Form") {
@@ -269,12 +270,14 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             }
                         } else {
                             var draft by remember(name) { mutableStateOf(fieldValues[name] ?: value) }
-                            BasicTextField(draft, { draft = it; fieldValues = fieldValues + (name to it) },
-                                Modifier.fillMaxWidth().heightIn(min = 48.dp).background(T.s2, RoundedCornerShape(10.dp))
-                                    .border(1.dp, T.outline, RoundedCornerShape(10.dp)).padding(12.dp)
-                                    .semantics { contentDescription = "Form field $name" },
-                                textStyle = TextStyle(color = T.text, fontSize = 14.sp),
-                                cursorBrush = SolidColor(T.accent))
+                            Column {
+                                BasicTextField(draft, { draft = it; fieldValues = fieldValues + (name to it) },
+                                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 12.dp)
+                                        .semantics { contentDescription = "Form field $name" },
+                                    textStyle = TextStyle(color = T.text, fontSize = 14.sp),
+                                    cursorBrush = SolidColor(T.text))
+                                Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+                            }
                         }
                         Spacer(Modifier.height(10.dp))
                     }
@@ -351,7 +354,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     } else Txt("Rendering page...", 14, Dim)
                 }
                 if (mode == "Sign") {
-                    Box(Modifier.fillMaxWidth().height(140.dp).background(Color.White, RoundedCornerShape(12.dp))) {
+                    Box(Modifier.fillMaxWidth().height(140.dp).background(Color.White)) {
                         Canvas(Modifier.fillMaxSize().pointerInput(Unit) {
                             detectDragGestures(
                                 onDragStart = { signDraft = listOf(it) },
@@ -370,43 +373,35 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             }
         }
         noteAt?.let { at ->
-            Box(Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { noteAt = null },
-                contentAlignment = androidx.compose.ui.Alignment.Center) {
-                Column(Modifier.padding(24.dp).background(T.s1, RoundedCornerShape(16.dp))
-                    .border(1.dp, T.outline, RoundedCornerShape(16.dp)).padding(20.dp)) {
-                    Txt("Note", 16, Paper, bold = true)
-                    Spacer(Modifier.height(10.dp))
+            DialogueWindow("Note", onDismiss = { noteAt = null }) {
+                Spacer(Modifier.height(10.dp))
+                Column {
                     BasicTextField(noteText, { noteText = it },
-                        Modifier.fillMaxWidth().heightIn(min = 64.dp).background(T.s2, RoundedCornerShape(10.dp))
-                            .border(1.dp, T.outline, RoundedCornerShape(10.dp)).padding(12.dp)
+                        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(vertical = 10.dp)
                             .semantics { contentDescription = "Note text" },
                         textStyle = TextStyle(color = T.text, fontSize = 14.sp),
-                        cursorBrush = SolidColor(T.accent))
-                    Spacer(Modifier.height(14.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Btn("Add note", fill = true) {
-                            if (noteText.isNotBlank()) pending = pending + Pending.Note(page, at.x, at.y, noteText)
-                            noteAt = null
-                        }
-                        Btn("Cancel") { noteAt = null }
+                        cursorBrush = SolidColor(T.text))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    WordAction("Cancel") { noteAt = null }
+                    WordAction("OK", primary = true) {
+                        if (noteText.isNotBlank()) pending = pending + Pending.Note(page, at.x, at.y, noteText)
+                        noteAt = null
                     }
                 }
             }
         }
         if (confirmClose) {
-            Box(Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { confirmClose = false },
-                contentAlignment = androidx.compose.ui.Alignment.Center) {
-                Column(Modifier.padding(24.dp).background(T.s1, RoundedCornerShape(16.dp))
-                    .border(1.dp, T.outline, RoundedCornerShape(16.dp)).padding(20.dp)) {
-                    Txt("Unsaved marks", 16, Paper, bold = true)
-                    Spacer(Modifier.height(8.dp))
-                    Txt("Save annotations and form values into the PDF before closing?", 13, T.text2)
-                    Spacer(Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Btn("Save", fill = true) { confirmClose = false; save(true) }
-                        Btn("Discard") { confirmClose = false; onClose() }
-                        Btn("Cancel") { confirmClose = false }
-                    }
+            DialogueWindow("Unsaved marks",
+                "Save annotations and form values into the PDF before closing?",
+                onDismiss = { confirmClose = false }) {
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    WordAction("Cancel") { confirmClose = false }
+                    WordAction("Discard", danger = true) { confirmClose = false; onClose() }
+                    WordAction("Save", primary = true) { confirmClose = false; save(true) }
                 }
             }
         }

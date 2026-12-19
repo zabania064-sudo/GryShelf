@@ -126,7 +126,8 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             }
         }
         if (showMarks && chromeVisible) {
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s1).padding(10.dp)) {
+            Column(Modifier.fillMaxWidth()) {
+                Hairline()
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(GIcon.Bookmark, T.icon, 18); Spacer(Modifier.width(8.dp))
                     Txt("Bookmarks", 13, Paper, bold = true)
@@ -134,7 +135,8 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
                     IconBtn(GIcon.Close, "Close bookmarks") { showMarks = false }
                 }
                 if (marks.isEmpty()) Txt("None yet.", 12, Dim)
-                marks.forEach { b ->
+                marks.forEachIndexed { mi, b ->
+                    if (mi > 0) Hairline()
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .clickable {
                             val idx = b.position.substringBefore("/").toIntOrNull() ?: 0
@@ -153,6 +155,7 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
                         }
                     }
                 }
+                Hairline()
             }
             Spacer(Modifier.height(8.dp))
         }
@@ -296,13 +299,18 @@ fun EpubReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
         Spacer(Modifier.height(12.dp)); ProgressBar(if (spine.isEmpty()) 0 else (chapter + 1) * 100 / spine.size); Spacer(Modifier.height(12.dp))
         if (error.isNotBlank()) { Txt(error, 14, Dim); Spacer(Modifier.height(8.dp)) }
         if (showToc) {
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp).clip(RoundedCornerShape(12.dp)).background(T.s1).padding(12.dp)) {
+            Hairline()
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
                 items(spine.size) { i ->
-                    Txt("${i + 1}. ${spine[i].second}", 14, if (i == chapter) Paper else Dim,
-                        bold = i == chapter,
-                        modifier = Modifier.fillMaxWidth().clickable { chapter = i; showToc = false }.heightIn(min = 48.dp).padding(vertical = 12.dp))
+                    Column {
+                        if (i > 0) Hairline()
+                        Txt("${i + 1}. ${spine[i].second}", 14, if (i == chapter) Paper else Dim,
+                            bold = i == chapter,
+                            modifier = Modifier.fillMaxWidth().clickable { chapter = i; showToc = false }.heightIn(min = 48.dp).padding(vertical = 12.dp))
+                    }
                 }
             }
+            Hairline()
             Spacer(Modifier.height(8.dp))
         }
         val (bg, fg) = when (theme) { 0 -> "#000000" to "#FFFFFF"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
@@ -369,8 +377,9 @@ fun DocxReader(file: File) {
             when (b.optString("kind")) {
                 "table" -> {
                     val rows = b.optJSONArray("rows")
-                    Column(Modifier.clip(RoundedCornerShape(12.dp)).background(T.s1).padding(4.dp)) {
+                    Column {
                         if (rows != null) for (r in 0 until rows.length()) {
+                            if (r > 0) Hairline()
                             val cells = rows.getJSONArray(r)
                             Row(Modifier.fillMaxWidth()) {
                                 for (c in 0 until cells.length()) {
@@ -433,11 +442,14 @@ fun XlsxReader(file: File) {
         else Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) { LazyColumn(Modifier.width(1400.dp).fillMaxHeight()) {
             items(rows.length()) { r ->
                 val cells = rows.getJSONArray(r)
-                Row {
-                    Box(Modifier.width(44.dp).background(T.s2).padding(8.dp)) { Txt("${r + 1}", 11, Dim) }
-                    for (c in 0 until cells.length()) {
-                        Box(Modifier.width(130.dp).background(if (r % 2 == 0) T.s1 else T.bg).padding(8.dp)) {
-                            Txt(cells.optString(c), 13, Paper)
+                Column {
+                    if (r > 0) Hairline()
+                    Row {
+                        Box(Modifier.width(44.dp).padding(8.dp)) { Txt("${r + 1}", 11, Dim) }
+                        for (c in 0 until cells.length()) {
+                            Box(Modifier.width(130.dp).padding(8.dp)) {
+                                Txt(cells.optString(c), 13, Paper)
+                            }
                         }
                     }
                 }
@@ -474,7 +486,7 @@ fun PptxReader(file: File) {
         }
         Spacer(Modifier.height(10.dp))
         val slide = slides.getOrNull(idx)
-        Column(Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)).background(T.s1).padding(20.dp)
+        Column(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 8.dp)
             .verticalScroll(rememberScrollState())) {
             val texts = slide?.optJSONArray("texts")
             if (texts != null) for (i in 0 until texts.length()) {
@@ -490,7 +502,7 @@ fun PptxReader(file: File) {
                     decodeSampled(out.absolutePath, 900)
                 }
                 bmp?.let {
-                    Image(it.asImageBitmap(), "slide image", Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.FillWidth)
+                    Image(it.asImageBitmap(), "slide image", Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.FillWidth)
                     Spacer(Modifier.height(10.dp))
                 }
             }
@@ -549,10 +561,11 @@ fun TextReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
         Spacer(Modifier.height(10.dp))
         if (!loaded) Txt("Loading...", 14, Dim)
         else if (editing) {
-            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).background(T.s1).padding(16.dp)
+            Box(Modifier.fillMaxSize().padding(horizontal = 4.dp)
                 .verticalScroll(rememberScrollState())) {
                 BasicTextField(text, { text = it }, Modifier.fillMaxWidth(),
-                    textStyle = TextStyle(color = Paper, fontSize = 15.sp, lineHeight = 22.sp))
+                    textStyle = TextStyle(color = Paper, fontSize = 15.sp, lineHeight = 22.sp),
+                    cursorBrush = androidx.compose.ui.graphics.SolidColor(T.text))
             }
         } else {
             val scrollState = rememberScrollState()

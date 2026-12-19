@@ -158,16 +158,9 @@ class OfficeActivity : ComponentActivity() {
                         }
                         if (editable && EditBus.editing) {
                             IconBtn(GIcon.Rotate, "Undo") { EditBus.uno(".uno:Undo") }
-                            Box(Modifier.heightIn(min = 48.dp)
-                                .clip(androidx.compose.foundation.shape.RoundedCornerShape(Tok.saveRadius))
-                                .background(if (EditBus.dirty) T.text else Color(0xFF333338))
-                                .clickable { doSave(false) }
-                                .semantics { role = Role.Button; contentDescription = "Save document" }
-                                .padding(horizontal = Tok.savePadH, vertical = Tok.savePadV),
-                                contentAlignment = androidx.compose.ui.Alignment.Center) {
-                                Txt(if (EditBus.saving) "Saving..." else "Save", Tok.saveLabel,
-                                    if (EditBus.dirty) T.bg else T.text, bold = true)
-                            }
+                            // word action: dirty = white + underline, clean = muted
+                            WordAction(if (EditBus.saving) "Saving..." else "Save",
+                                primary = EditBus.dirty) { doSave(false) }
                         } else if (editable) Btn("Edit", fill = true) {
                             EditBus.editing = true
                             chromeVisible = true; chromeTick++
@@ -214,15 +207,16 @@ class OfficeActivity : ComponentActivity() {
                                 val pos = if (nav.count > 0) "${nav.index}/${nav.count}" else "${nav.index}"
                                 try { File(filesDir, "office-progress.txt").writeText(docUri + "\n" + pos) } catch (_: Throwable) {}
                             }
-                            if (chromeVisible || EditBus.editing) Row(Modifier.fillMaxWidth().padding(6.dp),
-                                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                Btn("Prev") { chromeTick++; nav.goTo(nav.index - 1) }
-                                Spacer(Modifier.width(8.dp))
-                                Txt("${nav.index + 1} / ${nav.count}" + (nav.sheetName?.let { " · $it" } ?: ""), 12, Dim)
-                                Spacer(Modifier.width(8.dp))
-                                Btn("Next") { chromeTick++; nav.goTo(nav.index + 1) }
-                                Spacer(Modifier.weight(1f))
-                                Btn("Zoom ${nav.zoomPercent}%") { chromeTick++; nav.resetZoom() }
+                            if (chromeVisible || EditBus.editing) Column {
+                                Hairline()
+                                Row(Modifier.fillMaxWidth(),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    WordAction("Prev") { chromeTick++; nav.goTo(nav.index - 1) }
+                                    Txt("${nav.index + 1} / ${nav.count}" + (nav.sheetName?.let { " · $it" } ?: ""), 12, Dim)
+                                    WordAction("Next") { chromeTick++; nav.goTo(nav.index + 1) }
+                                    Spacer(Modifier.weight(1f))
+                                    WordAction("Zoom ${nav.zoomPercent}%") { chromeTick++; nav.resetZoom() }
+                                }
                             }
                         })
                     // IME command input (v0.7.3): focusable AndroidView whose
@@ -257,19 +251,16 @@ class OfficeActivity : ComponentActivity() {
                         .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
                 }
                 if (confirmClose) {
-                    Box(Modifier.fillMaxSize().background(Color(0xCC000000)).clickable { confirmClose = false },
-                        contentAlignment = androidx.compose.ui.Alignment.Center) {
-                        Column(Modifier.padding(24.dp).background(T.s1, RoundedCornerShape(16.dp))
-                            .border(1.dp, T.outline, RoundedCornerShape(16.dp)).padding(20.dp)) {
-                            Txt("Unsaved changes", 16, Paper, bold = true)
-                            Spacer(Modifier.height(8.dp))
-                            Txt("Save your edits before closing? The original is kept once as ${file.name}.bak", 13, T.text2)
-                            Spacer(Modifier.height(16.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Btn("Save", fill = true) { confirmClose = false; doSave(true) }
-                                Btn("Discard") { confirmClose = false; EditBus.dirty = false; closeOffice() }
-                                Btn("Cancel") { confirmClose = false }
+                    DialogueWindow("Unsaved changes",
+                        "Save your edits before closing? The original is kept once as ${file.name}.bak",
+                        onDismiss = { confirmClose = false }) {
+                        Spacer(Modifier.height(14.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            WordAction("Cancel") { confirmClose = false }
+                            WordAction("Discard", danger = true) {
+                                confirmClose = false; EditBus.dirty = false; closeOffice()
                             }
+                            WordAction("Save", primary = true) { confirmClose = false; doSave(true) }
                         }
                     }
                 }
@@ -281,15 +272,19 @@ class OfficeActivity : ComponentActivity() {
     @Composable
     private fun ToolBtn(label: String, desc: String, active: Boolean = false,
                         style: TextStyle = TextStyle(), onClick: () -> Unit) {
-        Box(Modifier.heightIn(min = 44.dp).widthIn(min = Tok.toolBtn)
-            .background(if (active) Color(0xFF333338) else Color.Transparent,
-                RoundedCornerShape(Tok.toolBtnRadius))
+        Box(Modifier.heightIn(min = 48.dp).widthIn(min = Tok.toolBtn)
             .clickable { onClick() }
             .semantics { role = Role.Button; contentDescription = desc; selected = active }
             .padding(horizontal = 9.dp, vertical = 8.dp),
             contentAlignment = androidx.compose.ui.Alignment.Center) {
-            androidx.compose.foundation.text.BasicText(label,
-                style = TextStyle(color = if (active) T.text else T.text2, fontSize = 13.sp).merge(style))
+            Column(Modifier.width(IntrinsicSize.Max),
+                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                androidx.compose.foundation.text.BasicText(label,
+                    style = TextStyle(color = if (active) T.text else T.text2, fontSize = 14.sp).merge(style))
+                Spacer(Modifier.height(3.dp))
+                Box(Modifier.fillMaxWidth().height(2.dp)
+                    .background(if (active) T.text else Color.Transparent))
+            }
         }
     }
 
@@ -297,10 +292,10 @@ class OfficeActivity : ComponentActivity() {
     private fun EditToolbar(isSheet: Boolean, onKeyboard: () -> Unit, onSave: () -> Unit,
                             onCopy: () -> Unit, onPaste: () -> Unit) {
         val st = EditBus.states
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.toolbarRadius))
-            .background(T.s1).border(1.dp, T.outline, RoundedCornerShape(Tok.toolbarRadius))
-            .horizontalScroll(rememberScrollState()).padding(Tok.toolbarPad),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Hairline()
+        Row(Modifier.fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             ToolBtn("⌨", "Show keyboard") { onKeyboard() }
             ToolBtn("↩", "Undo") { EditBus.uno(".uno:Undo") }
@@ -331,17 +326,10 @@ class OfficeActivity : ComponentActivity() {
         var editingDraft by remember { mutableStateOf(false) }
         LaunchedEffect(EditBus.cellAddress) { editingDraft = false; draft = EditBus.cellFormula }
         LaunchedEffect(EditBus.cellFormula) { if (!editingDraft) draft = EditBus.cellFormula }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.formulaRadius))
-            .background(T.s1).border(1.dp, T.outline, RoundedCornerShape(Tok.formulaRadius))
-            .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        Row(Modifier.fillMaxWidth(),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            Box(Modifier.clip(RoundedCornerShape(Tok.cellRefRadius))
-                .background(Color(0xFF333338))
-                .padding(horizontal = 11.dp, vertical = 7.dp)) {
-                Txt(EditBus.cellAddress.ifBlank { "Cell" }, 12, T.text, bold = true)
-            }
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Txt(EditBus.cellAddress.ifBlank { "Cell" }, 13, T.text, bold = true)
             Txt("fx", 15, Dim)
             BasicTextField(
                 value = draft,
@@ -353,12 +341,11 @@ class OfficeActivity : ComponentActivity() {
                 cursorBrush = SolidColor(T.text),
                 singleLine = true,
             )
-            Box(Modifier.size(44.dp).clickable { EditBus.commitCell(draft); editingDraft = false }
-                .semantics { role = Role.Button; contentDescription = "Set cell value" },
-                contentAlignment = androidx.compose.ui.Alignment.Center) {
-                Icon(GIcon.Check, T.text, 18)
+            WordAction("Set", primary = editingDraft) {
+                EditBus.commitCell(draft); editingDraft = false
             }
         }
+        Hairline()
     }
 
     private fun closeOffice() {

@@ -106,23 +106,22 @@ sealed class Screen {
          maxLines = maxLines, overflow = TextOverflow.Ellipsis,
         style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size*1.4).sp, fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal))
 }
+// v0.7.4 de-box: every former boxed button is now an interactable word.
+// fill=true (primary / selected) renders white + underline via WordAction.
 @Composable fun Btn(label: String, modifier: Modifier = Modifier, fill: Boolean = false, onClick: () -> Unit) {
-    val (src, scale) = pressScale()
-    Box(modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(12.dp)).background(if (fill) T.text else T.s2).border(1.dp, if (fill) T.text else T.outline, RoundedCornerShape(12.dp))
-        .clickable(interactionSource = src, indication = null) { onClick() }
-        .semantics { role = Role.Button }
-        .padding(horizontal = 16.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
-        Txt(label, 13, if (fill) T.bg else T.text, bold = true)
-    }
+    WordAction(label, modifier, primary = fill, onClick = onClick)
 }
+// Underline field: letters over a hairline, no search-box container.
 @Composable fun Field(value: String, hint: String, modifier: Modifier = Modifier, minLines: Int = 1, onChange: (String) -> Unit) {
-    Box(modifier.heightIn(min = 46.dp).clip(RoundedCornerShape(Tok.searchRadius)).background(T.s3)
-        .border(1.dp, T.outline, RoundedCornerShape(Tok.searchRadius))
-        .padding(horizontal = 14.dp, vertical = Tok.searchPadV)) {
-        if (value.isEmpty()) Txt(hint, Tok.searchText, Dim)
-        BasicTextField(value, onChange, Modifier.fillMaxWidth().heightIn(min = (minLines * 20).dp),
-            textStyle = TextStyle(color = Paper, fontSize = Tok.searchText.sp))
+    Column(modifier) {
+        Box(Modifier.fillMaxWidth().heightIn(min = 46.dp)
+            .padding(horizontal = 2.dp, vertical = Tok.searchPadV)) {
+            if (value.isEmpty()) Txt(hint, Tok.searchText, Dim)
+            BasicTextField(value, onChange, Modifier.fillMaxWidth().heightIn(min = (minLines * 20).dp),
+                textStyle = TextStyle(color = Paper, fontSize = Tok.searchText.sp),
+                cursorBrush = androidx.compose.ui.graphics.SolidColor(T.text))
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
     }
 }
 
@@ -244,17 +243,14 @@ fun App(db: Db, viewUri: String?) {
                             db.touch(d.uri); screen = Screen.Editor(d) })
                     }
                 }
-                if (!librarySelecting) Box(Modifier.fillMaxWidth()
-                    .padding(horizontal = Tok.navMargin, vertical = 10.dp)) {
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.navRadius))
-                        .background(Color(0xF50A0A0B)).border(1.dp, T.outline, RoundedCornerShape(Tok.navRadius))
-                        .padding(horizontal = 6.dp, vertical = 8.dp)) {
+                if (!librarySelecting) Column(Modifier.fillMaxWidth()) {
+                    Hairline()
+                    Row(Modifier.fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp)) {
                     val tabs = listOf("Home" to GIcon.Home, "Library" to GIcon.Book, "Editing" to GIcon.Pencil)
                     tabs.forEachIndexed { i, (label, icon) ->
                         val sel = tab == i
                         Column(Modifier.weight(1f)
-                            .clip(RoundedCornerShape(15.dp))
-                            .background(if (sel) Color(0xFF2E2E33) else Color.Transparent)
                             .clickable { tab = i }
                             .semantics { role = Role.Tab; selected = sel }
                             .padding(vertical = 7.dp),
@@ -299,10 +295,9 @@ fun timeAgo(t: Long): String {
 @Composable fun DocRow(d: Doc, onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
     val (src, scale) = pressScale()
     Row(Modifier.fillMaxWidth().graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(Tok.radius)).background(T.s1).border(1.dp, T.outline, RoundedCornerShape(Tok.radius))
         .combinedClickable(interactionSource = src, indication = null,
             onClick = onClick, onLongClick = onLongClick)
-        .padding(Tok.histPad), verticalAlignment = Alignment.CenterVertically) {
+        .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         val ctx2 = LocalContext.current
         val thumbPath by produceState(d.coverPath, d.uri, d.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, d) } }
         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 160) }
@@ -323,7 +318,7 @@ fun timeAgo(t: Long): String {
             }
         }
     }
-    Spacer(Modifier.height(10.dp))
+    Hairline()
 }
 fun fmtSize(n: Long): String = when {
     n <= 0 -> ""; n < 1024 -> "$n B"; n < 1024 * 1024 -> "${n / 1024} KB"
@@ -337,10 +332,7 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
     LazyColumn(Modifier.fillMaxSize()) {
         item {
             Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(Tok.brandMark).clip(RoundedCornerShape(Tok.brandMarkRadius))
-                    .background(Color(0xFF2E2E33)), contentAlignment = Alignment.Center) {
-                    Icon(GIcon.Book, T.text, 18)
-                }
+                Icon(GIcon.Book, T.text, 26)
                 Spacer(Modifier.width(10.dp))
                 Column {
                     SerifTxt("GryShelf", Tok.brandTitle, T.text)
@@ -356,8 +348,7 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
             DOC_TYPES.chunked(4).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tok.tileGap)) {
                     row.forEach { t ->
-                        Column(Modifier.weight(1f).clip(RoundedCornerShape(Tok.radius)).background(T.s1)
-                            .border(1.dp, T.outline, RoundedCornerShape(Tok.radius))
+                        Column(Modifier.weight(1f)
                             .clickable { onType(t) }
                             .semantics { role = Role.Button; contentDescription = "$t files" }
                             .padding(vertical = Tok.tilePadV),
@@ -419,9 +410,9 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
         val ctx2 = LocalContext.current
         val thumbPath by produceState(b.coverPath, b.uri, b.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, b) } }
         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
-        Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(Tok.radiusSm))
-            .background(T.s2).border(if (selected) 2.dp else 1.dp,
-                if (selected) T.text else T.outline, RoundedCornerShape(Tok.radiusSm))) {
+        Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(6.dp))
+            .background(T.s2)
+            .then(if (selected) Modifier.border(2.dp, T.text, RoundedCornerShape(6.dp)) else Modifier)) {
             // thumbnail ALWAYS when one exists, incl. inside groups
             if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
                 Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -436,8 +427,7 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
                 Txt(b.displayTitle, Tok.coverTitle, T.text, bold = true, maxLines = 2)
             }
             val pct = progressPct(b.progress)
-            if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .background(Color(0xB3000000)).padding(6.dp)) { ProgressBar(pct) }
+            if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()) { ProgressBar(pct) }
             if (selecting) Box(Modifier.align(Alignment.TopStart).padding(8.dp).size(28.dp)
                 .clip(RoundedCornerShape(999.dp))
                 .background(if (selected) T.text else Color(0xB3000000))
@@ -447,9 +437,9 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
             } else if (onMenu != null) Box(Modifier.align(Alignment.TopEnd)) {
                 MenuBtn("Book options") { onMenu() }
             }
-            if (pct >= 100 && !selecting) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)
-                .clip(RoundedCornerShape(999.dp)).background(T.s4).padding(6.dp)) {
-                Icon(GIcon.Check, T.text, 14)
+            if (pct >= 100 && !selecting) Box(Modifier.align(Alignment.TopEnd).padding(10.dp)) {
+                Box(Modifier.offset(x = 1.dp, y = 1.dp)) { Icon(GIcon.Check, Color(0xCC000000), 18) }
+                Icon(GIcon.Check, T.text, 18)
             }
         }
         // title lives on the cover overlay only (AniTail); nothing below
@@ -457,18 +447,18 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
 }
 
 @Composable fun MenuDialog(title: String, items: List<Pair<String, () -> Unit>>, onDismiss: () -> Unit) {
-    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
-        Column(Modifier.clip(RoundedCornerShape(16.dp)).background(T.s1)
-            .border(1.dp, T.outline, RoundedCornerShape(16.dp)).padding(16.dp)
-            .verticalScroll(rememberScrollState())) {
-            SerifTxt(title, 17, T.text, maxLines = 2)
-            Spacer(Modifier.height(8.dp))
-            items.forEach { (label, act) ->
+    DialogueWindow(title, onDismiss = onDismiss) {
+        Spacer(Modifier.height(10.dp))
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            items.forEachIndexed { i, (label, act) ->
+                if (i > 0) Hairline()
                 Txt(label, 15, T.text, modifier = Modifier.fillMaxWidth()
                     .clickable { act() }.heightIn(min = 48.dp).padding(vertical = 13.dp))
             }
-            Spacer(Modifier.height(4.dp))
-            Btn("Cancel") { onDismiss() }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            WordAction("Cancel") { onDismiss() }
         }
     }
 }
@@ -476,16 +466,14 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
 @Composable fun NameDialog(title: String, initial: String, confirm: String,
                         onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var value by remember { mutableStateOf(initial) }
-    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
-        Column(Modifier.clip(RoundedCornerShape(16.dp)).background(T.s1)
-            .border(1.dp, T.outline, RoundedCornerShape(16.dp)).padding(20.dp)) {
-            SerifTxt(title, 18, T.text, maxLines = 2)
-            Spacer(Modifier.height(14.dp))
-            Field(value, "Group name", Modifier.fillMaxWidth()) { value = it }
-            Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Btn(confirm, fill = true) { if (value.isNotBlank()) onConfirm(value.trim()) }
-                Btn("Cancel") { onDismiss() }
+    DialogueWindow(title, onDismiss = onDismiss) {
+        Spacer(Modifier.height(14.dp))
+        Field(value, "Group name", Modifier.fillMaxWidth()) { value = it }
+        Spacer(Modifier.height(14.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            WordAction("Cancel") { onDismiss() }
+            WordAction(confirm, primary = true, enabled = value.isNotBlank()) {
+                if (value.isNotBlank()) onConfirm(value.trim())
             }
         }
     }
@@ -582,8 +570,8 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                         val thumbPath by produceState("", grp.coverUri, localRefresh) {
                             value = if (cover == null) "" else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx, cover) } }
                         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
-                        Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(Tok.radiusSm))
-                            .background(T.s2).border(1.dp, T.outline, RoundedCornerShape(Tok.radiusSm))) {
+                        Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(6.dp))
+                            .background(T.s2)) {
                             // group cover = first book added, thumbnail always when it exists
                             if (bmp != null) Image(bmp.asImageBitmap(), grp.label,
                                 Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -604,8 +592,9 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
 
     } // content Box
     if (selecting) {
-        Column(Modifier.fillMaxWidth().background(T.s2).border(1.dp, T.outline)
-            .padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Column(Modifier.fillMaxWidth()) {
+            Hairline()
+            Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Txt("${selected.size} selected", 15, T.text, bold = true)
                 Spacer(Modifier.weight(1f))
@@ -622,6 +611,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                     if (selected.isNotEmpty()) addSheet = true
                 }
                 Btn("Done") { exitSelect() }
+            }
             }
         }
     }
@@ -846,11 +836,10 @@ fun EditingTab(db: Db, refresh: Int, onEdit: (Doc) -> Unit) {
         if (docs.isEmpty()) EmptyState("No $type files", "")
         LazyColumn(Modifier.fillMaxSize()) {
             items(docs) { d ->
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(Tok.radius)).background(T.s1)
-                    .border(1.dp, T.outline, RoundedCornerShape(Tok.radius))
+                Row(Modifier.fillMaxWidth()
                     .clickable { onEdit(d) }
                     .semantics { role = Role.Button; contentDescription = "Edit ${d.displayTitle}" }
-                    .padding(Tok.editRowPad), verticalAlignment = Alignment.CenterVertically) {
+                    .padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     val ctx3 = LocalContext.current
                     val tp by produceState(d.coverPath, d.uri, d.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx3, d) } }
                     val tb = remember(tp) { decodeSampled(tp, 160) }
@@ -867,12 +856,9 @@ fun EditingTab(db: Db, refresh: Int, onEdit: (Doc) -> Unit) {
                             .filter { it.isNotBlank() }.joinToString("  ·  "),
                             Tok.editMeta, T.text3, maxLines = 1)
                     }
-                    Box(Modifier.size(Tok.editOpen).clip(RoundedCornerShape(Tok.editOpenRadius))
-                        .background(Color(0xFF2E2E33)), contentAlignment = Alignment.Center) {
-                        Icon(GIcon.Pencil, T.text2, 16)
-                    }
+                    Icon(GIcon.Pencil, T.text2, 20)
                 }
-                Spacer(Modifier.height(10.dp))
+                Hairline()
             }
         }
     }
@@ -954,14 +940,14 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         Spacer(Modifier.height(22.dp))
         SectionLabel("Appearance")
         Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s2)
-            .border(1.dp, T.outline, RoundedCornerShape(12.dp)).padding(16.dp),
+        Row(Modifier.fillMaxWidth().padding(vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Txt("AniTail Black", 15, T.text, bold = true)
             }
             Icon(GIcon.Check, T.text, 20)
         }
+        Hairline()
         Spacer(Modifier.height(22.dp))
         SectionLabel("Storage")
         Spacer(Modifier.height(10.dp))
@@ -984,8 +970,7 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         Spacer(Modifier.height(22.dp))
         SectionLabel("Diagnostics")
         Spacer(Modifier.height(10.dp))
-        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s2)
-            .border(1.dp, T.outline, RoundedCornerShape(12.dp)).padding(16.dp),
+        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Txt("Background logs", 15, T.text, bold = true, modifier = Modifier.weight(1f))
             Btn(if (logOn) "On" else "Off", fill = logOn) {

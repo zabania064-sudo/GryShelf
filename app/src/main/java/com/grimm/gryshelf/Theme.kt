@@ -103,22 +103,79 @@ val Panel get() = T.s2; val Line get() = T.outline
     return src to if (pressed) 0.97f else 1f
 }
 
+// v0.7.4 de-box (Director): interactable words and letters, not boxes.
+// A tab is a word; selection is weight + a 2dp underline, never a filled pill.
 @Composable fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
     val (src, scale) = pressScale()
-    // .seg button: pad 8, radius 9, 12px/650; on = slate fill (AniTail #333338)
-    Box(Modifier.fillMaxWidth().heightIn(min = 40.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(Tok.segRadius)).background(if (selected) Color(0xFF333338) else Color.Transparent)
+    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Tab; this.selected = selected }
         .padding(horizontal = 14.dp, vertical = Tok.segBtnPadV), contentAlignment = Alignment.Center) {
-        Txt(label, Tok.segLabel, if (selected) T.text else T.text2, bold = selected)
+        Column(Modifier.width(IntrinsicSize.Max), horizontalAlignment = Alignment.CenterHorizontally) {
+            Txt(label, 13, if (selected) T.text else T.text2, bold = selected)
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.fillMaxWidth().height(2.dp)
+                .background(if (selected) T.text else Color.Transparent))
+        }
     }
 }
 
+// Flat word-tab row over one hairline; no seg container.
 @Composable fun SegRow(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
-    Row(modifier.clip(RoundedCornerShape(Tok.radiusSeg)).background(T.s3)
-        .border(1.dp, T.outline, RoundedCornerShape(Tok.radiusSeg))
-        .padding(Tok.segPad), horizontalArrangement = Arrangement.spacedBy(4.dp), content = content)
+    Column(modifier) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), content = content)
+        Hairline()
+    }
+}
+
+@Composable fun Hairline(modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth().height(1.dp).background(T.outline))
+}
+
+// The one interactable-word action: Save / Discard / Cancel / OK / Edit...
+// Primary (or selected) = white semibold word + underline. Secondary =
+// muted word. Danger = red word. No fill, no border, no pill, ever.
+// 48dp touch target kept; press feedback is the scale, not a box flash.
+@Composable fun WordAction(label: String, modifier: Modifier = Modifier,
+                          primary: Boolean = false, danger: Boolean = false,
+                          enabled: Boolean = true, onClick: () -> Unit) {
+    val (src, scale) = pressScale()
+    val color = when {
+        !enabled -> T.text3
+        danger -> T.danger
+        primary -> T.text
+        else -> T.text2
+    }
+    Box(modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clickable(interactionSource = src, indication = null, enabled = enabled) { onClick() }
+        .semantics { role = Role.Button; contentDescription = label }
+        .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+        Column(Modifier.width(IntrinsicSize.Max), horizontalAlignment = Alignment.CenterHorizontally) {
+            Txt(label, 14, color, bold = primary || danger, maxLines = 1)
+            Spacer(Modifier.height(3.dp))
+            Box(Modifier.fillMaxWidth().height(2.dp)
+                .background(if (primary && enabled) T.text else Color.Transparent))
+        }
+    }
+}
+
+// Proper dialogue window (AlertDialog shape): one raised surface, title,
+// short body text, then caller content ending in right-aligned word
+// actions. No bordered card-in-a-scrim, no filled buttons inside.
+@Composable fun DialogueWindow(title: String, body: String? = null,
+                              onDismiss: () -> Unit,
+                              content: @Composable ColumnScope.() -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Column(Modifier.fillMaxWidth().widthIn(max = 420.dp)
+            .clip(RoundedCornerShape(28.dp)).background(T.s2)
+            .padding(horizontal = 24.dp, vertical = 22.dp)) {
+            Txt(title, 20, T.text, bold = true, maxLines = 2)
+            if (!body.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp)); Txt(body, 14, T.text2)
+            }
+            content()
+        }
+    }
 }
 
 @Composable fun ProgressBar(pct: Int, modifier: Modifier = Modifier) {
@@ -155,11 +212,8 @@ fun typeIcon(type: String): GIcon = when (type) {
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Button; contentDescription = desc },
         contentAlignment = Alignment.Center) {
-        Box(Modifier.size(Tok.iconBtn).clip(RoundedCornerShape(Tok.iconBtnRadius))
-            .background(T.s3).border(1.dp, T.outline, RoundedCornerShape(Tok.iconBtnRadius)),
-            contentAlignment = Alignment.Center) {
-            Icon(kind, tint, Tok.iconBtnGlyph)
-        }
+        // plain glyph, no boxed container (v0.7.4 de-box)
+        Icon(kind, tint, 22)
     }
 }
 
@@ -168,9 +222,11 @@ fun typeIcon(type: String): GIcon = when (type) {
     Box(Modifier.size(48.dp).clickable { onClick() }
         .semantics { role = Role.Button; contentDescription = desc },
         contentAlignment = Alignment.Center) {
-        Box(Modifier.size(Tok.menuVisual).clip(RoundedCornerShape(999.dp))
-            .background(Color(0x99000000)),
-            contentAlignment = Alignment.Center) { Icon(GIcon.More, T.text, Tok.menuGlyph) }
+        // plain glyph over covers; offset dark copy is a halo, not a pill
+        Box(contentAlignment = Alignment.Center) {
+            Box(Modifier.offset(x = 1.dp, y = 1.dp)) { Icon(GIcon.More, Color(0xCC000000), 20) }
+            Icon(GIcon.More, T.text, 20)
+        }
     }
 }
 

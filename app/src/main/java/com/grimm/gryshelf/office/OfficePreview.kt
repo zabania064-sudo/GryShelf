@@ -627,7 +627,6 @@ private fun OfficePageBar(
 ) {
     val page = navigation.index
     val count = navigation.count
-    val buttonColors = IconButtonDefaults.iconButtonColors(contentColor = colors.content)
     Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp)) {
         if (count > 0) {
             Row(
@@ -635,16 +634,20 @@ private fun OfficePageBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(colors = buttonColors, enabled = page > 0, onClick = { navigation.goTo(page - 1) }) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous")
+                Box(Modifier.height(48.dp).clickable(enabled = page > 0, role = Role.Button) { navigation.goTo(page - 1) }
+                    .padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                    Text("Prev", style = MaterialTheme.typography.labelLarge,
+                        color = if (page > 0) colors.content else colors.secondaryContent)
                 }
                 Text(
                     "${page + 1} / $count",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.content,
                 )
-                IconButton(colors = buttonColors, enabled = page + 1 < count, onClick = { navigation.goTo(page + 1) }) {
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next")
+                Box(Modifier.height(48.dp).clickable(enabled = page + 1 < count, role = Role.Button) { navigation.goTo(page + 1) }
+                    .padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
+                    Text("Next", style = MaterialTheme.typography.labelLarge,
+                        color = if (page + 1 < count) colors.content else colors.secondaryContent)
                 }
             }
         }
@@ -667,7 +670,7 @@ private fun OfficeZoomButton(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            "${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.labelSmall,
+            "Zoom ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge,
             color = if (canReset) colors.accent else colors.secondaryContent,
         )
     }
@@ -700,13 +703,13 @@ private fun OfficePartTabs(
             val tile = Modifier.clip(shape).selectable(selected, role = Role.Tab, onClick = { onSelect(index) })
             if (thumbnails) {
                 Column(
-                    tile.width(78.dp).background(colors.canvas)
-                        .border(1.dp, if (selected) accent else colors.divider, shape)
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    tile.width(78.dp).padding(horizontal = 4.dp, vertical = 3.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     OfficeSlideThumbnail(document, index)
                     Text("${index + 1}", style = MaterialTheme.typography.labelSmall, color = if (selected) accent else colors.content)
+                    Box(Modifier.fillMaxWidth().height(2.dp)
+                        .background(if (selected) accent else Color.Transparent))
                 }
             } else {
                 Box(
