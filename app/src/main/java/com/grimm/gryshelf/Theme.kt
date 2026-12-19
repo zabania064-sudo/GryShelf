@@ -34,14 +34,21 @@ import androidx.compose.ui.unit.sp
 // small-caps section labels. Amber disciplined to <=3% of pixels: progress
 // fill + active nav dot + selection ring ONLY. Everything else slate/paper.
 object T {
-    val bg = Color(0xFF101216); val s1 = Color(0xFF1C2129); val s2 = Color(0xFF232B36)
-    val s3 = Color(0xFF2B3542); val s4 = Color(0xFF46586E)
-    val outline = Color(0xFF2B3542); val outlineStrong = Color(0xFF46586E)
-    val text = Color(0xFFF4EFE6); val text2 = Color(0xFFC7CBD1); val text3 = Color(0xFF9D9B97)
-    val slate = Color(0xFF46586E); val icon = Color(0xFF949CA4)
-    val accent = Color(0xFFE8A33D); val onAccent = Color(0xFF241708)
-    val accentDim = Color(0x2EE8A33D); val danger = Color(0xFFF87171)
+    // AniTail Black (Director 2026-12-19): pure black, neutral grey surfaces,
+    // white text; covers/thumbnails and colored file icons carry the color.
+    val bg = Color(0xFF000000); val s1 = Color(0xFF0A0A0B); val s2 = Color(0xFF161618)
+    val s3 = Color(0xFF1F1F22); val s4 = Color(0xFF2A2A2E)
+    val outline = Color(0xFF26262A); val outlineStrong = Color(0xFF3A3A40)
+    val text = Color(0xFFFFFFFF); val text2 = Color(0xFFC9C9CE); val text3 = Color(0xFF8E8E96)
+    val slate = Color(0xFF2A2A2E); val icon = Color(0xFFB9B9C0)
+    val accent = Color(0xFFFFFFFF); val onAccent = Color(0xFF000000)
+    val accentDim = Color(0x33FFFFFF); val danger = Color(0xFFF87171)
     val rChip = 8.dp; val rCard = 12.dp; val rHero = 16.dp
+}
+fun typeColor(type: String): Color = when (type) {
+    "PDF" -> Color(0xFFE5484D); "DOCX" -> Color(0xFF2F6FDE); "XLSX" -> Color(0xFF1F9D55)
+    "PPTX" -> Color(0xFFF0762B); "EPUB" -> Color(0xFF8B5CF6); "MD" -> Color(0xFF3A3A40)
+    "TXT" -> Color(0xFF6E6E76); else -> Color(0xFF55555E)
 }
 // legacy aliases (Readers.kt) mapped to tokens
 val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
@@ -93,11 +100,15 @@ fun typeIcon(type: String): GIcon = when (type) {
     "TXT", "MD" -> GIcon.Text; else -> GIcon.Doc
 }
 @Composable fun TypeBadge(type: String) {
-    Column(Modifier.size(48.dp, 60.dp).clip(RoundedCornerShape(6.dp)).background(T.s3)
-        .padding(vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween) {
-        Icon(typeIcon(type), T.icon, 22)
-        Txt(type.take(4), 9, T.text2, bold = true)
+    // WPS-style colored page badge, drawn, no trademark logos
+    Box(Modifier.size(48.dp, 60.dp).clip(RoundedCornerShape(6.dp)).background(typeColor(type))) {
+        Box(Modifier.align(Alignment.TopEnd).size(12.dp).background(Color(0x55FFFFFF)))
+        Column(Modifier.fillMaxSize().padding(vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween) {
+            Icon(typeIcon(type), Color.White, 22)
+            Txt(type.take(4), 9, Color.White, bold = true)
+        }
     }
 }
 @Composable fun IconBtn(kind: GIcon, desc: String, tint: Color = T.text2, onClick: () -> Unit) {
@@ -112,6 +123,14 @@ fun typeIcon(type: String): GIcon = when (type) {
     }
 }
 
+@Composable fun MenuBtn(desc: String, onClick: () -> Unit) {
+    // visible equivalent of long-press menus (HCI: no hidden-only actions)
+    Box(Modifier.size(48.dp).clip(RoundedCornerShape(999.dp)).background(Color(0xB3000000))
+        .clickable { onClick() }
+        .semantics { role = Role.Button; contentDescription = desc },
+        contentAlignment = Alignment.Center) { Icon(GIcon.More, T.text, 22) }
+}
+
 @Composable fun EmptyState(title: String, body: String, action: String? = null, onAction: (() -> Unit)? = null) {
     Column(Modifier.fillMaxWidth().padding(vertical = 40.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
@@ -124,7 +143,7 @@ fun typeIcon(type: String): GIcon = when (type) {
     }
 }
 
-enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus }
+enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus, More, Gear, Pencil, Edit }
 @Composable fun Icon(kind: GIcon, color: Color, size: Int = 24) {
     Canvas(Modifier.size(size.dp)) {
         val w = this.size.width; val h = this.size.height
@@ -160,6 +179,11 @@ enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chev
             GIcon.Share -> { line(12f to 15f,12f to 4f); line(7f to 8f,12f to 3f,17f to 8f); line(5f to 13f,5f to 20f,19f to 20f,19f to 13f) }
             GIcon.Close -> { line(6f to 6f,18f to 18f); line(18f to 6f,6f to 18f) }
             GIcon.Minus -> line(5f to 12f,19f to 12f)
+            GIcon.More -> { drawCircle(color, w*0.055f, p(12f,5f)); drawCircle(color, w*0.055f, p(12f,12f)); drawCircle(color, w*0.055f, p(12f,19f)) }
+            GIcon.Gear -> { drawCircle(color, w*0.16f, p(12f,12f), style=stroke)
+                line(12f to 3f,12f to 6f); line(12f to 18f,12f to 21f); line(3f to 12f,6f to 12f); line(18f to 12f,21f to 12f)
+                line(5.6f to 5.6f,7.8f to 7.8f); line(16.2f to 16.2f,18.4f to 18.4f); line(18.4f to 5.6f,16.2f to 7.8f); line(7.8f to 16.2f,5.6f to 18.4f) }
+            GIcon.Pencil, GIcon.Edit -> { line(16.5f to 4.5f,19.5f to 7.5f,8f to 19f,4f to 20f,5f to 16f, close=true); line(14.5f to 6.5f,17.5f to 9.5f) }
         }
     }
 }

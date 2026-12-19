@@ -47,6 +47,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -74,6 +75,10 @@ import java.io.File
 import java.security.MessageDigest
 
 
+// Survives composition disposal: SAF copy-back must finish after navigation.
+val AppScope = kotlinx.coroutines.CoroutineScope(
+    kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+
 fun hash(s: String): String =
     MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
 
@@ -82,6 +87,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         db = Db(this)
+        BgLog.log(this, "app", "start")
         val viewUri = intent?.data?.toString()
         setContent { App(db, viewUri) }
     }
@@ -89,8 +95,10 @@ class MainActivity : ComponentActivity() {
 
 sealed class Screen {
     object Tabs : Screen()
+    object Settings : Screen()
     data class TypeList(val type: String) : Screen()
     data class Reader(val doc: Doc) : Screen()
+    data class Editor(val doc: Doc) : Screen()
 }
 
 @Composable fun Txt(s: String, size: Int = 15, color: Color = Paper, bold: Boolean = false, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
@@ -121,6 +129,7 @@ fun App(db: Db, viewUri: String?) {
     val ctx = LocalContext.current
     var screen by remember { mutableStateOf<Screen>(Screen.Tabs) }
     var tab by remember { mutableStateOf(0) }
+    var librarySelecting by remember { mutableStateOf(false) }
     var refresh by remember { mutableStateOf(0) }
     var status by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
@@ -202,37 +211,44 @@ fun App(db: Db, viewUri: String?) {
         }
     }
     BackHandler(enabled = screen !is Screen.Tabs) { screen = Screen.Tabs; refresh++ }
-    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(
-        listOf(Color(0xFF1A212C), T.bg, T.bg)))) {
+    Box(Modifier.fillMaxSize().background(T.bg)) {
         when (val s = screen) {
             is Screen.Reader -> ReaderScreen(db, s.doc, onBack = { screen = Screen.Tabs; refresh++ })
+            is Screen.Editor -> EditorScreen(db, s.doc, onDone = { tab = 2; screen = Screen.Tabs; refresh++ })
+            is Screen.Settings -> SettingsScreen(
+                onBack = { screen = Screen.Tabs },
+                onAddFolder = { folderLauncher.launch(null) },
+                onRescan = { rescanAll() })
             is Screen.TypeList -> Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Btn("Back") { screen = Screen.Tabs }
-                    Spacer(Modifier.width(12.dp)); Icon(typeIcon(s.type), T.icon, 22); Spacer(Modifier.width(8.dp)); SerifTxt(s.type, 18, T.text)
+                    IconBtn(GIcon.Back, "Back") { screen = Screen.Tabs }
+                    Spacer(Modifier.width(8.dp)); TypeBadge(s.type); Spacer(Modifier.width(12.dp)); SerifTxt(s.type, 18, T.text)
                 }
                 Spacer(Modifier.height(12.dp))
                 val docs = remember(refresh, s.type) { db.byType(s.type) }
-                if (docs.isEmpty()) Txt("Nothing indexed yet. Tap refresh on Home after allowing all-files access in Files.", 14, Dim)
+                if (docs.isEmpty()) Txt("Nothing indexed yet.", 14, Dim)
                 LazyColumn { items(docs) { d -> DocRow(d) { openDoc(d) } } }
             }
             is Screen.Tabs -> Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f).padding(horizontal = 20.dp, vertical = 16.dp)) {
                     when (tab) {
                         0 -> HomeTab(db, refresh, status, onRescan = { rescanAll() },
-                            onType = { screen = Screen.TypeList(it) }, onDoc = { openDoc(it) })
-                        1 -> FilesTab(db, refresh, onDoc = { openDoc(it) },
-                            onAddFolder = { folderLauncher.launch(null) }, onRescan = { rescanAll() })
-                        else -> LibraryTab(db, refresh, status, onDoc = { openDoc(it) },
-                            onAdd = { bookLauncher.launch(arrayOf("*/*")) })
+                            onType = { screen = Screen.TypeList(it) }, onDoc = { openDoc(it) },
+                            onSettings = { screen = Screen.Settings })
+                        1 -> LibraryTab(db, refresh, status, onDoc = { openDoc(it) },
+                            onAdd = { bookLauncher.launch(arrayOf("*/*")) },
+                            onSelecting = { librarySelecting = it })
+                        else -> EditingTab(db, refresh, onEdit = { d ->
+                            db.touch(d.uri); screen = Screen.Editor(d) })
                     }
                 }
-                Row(Modifier.fillMaxWidth().background(T.s1).border(1.dp, T.outline).padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    val tabs = listOf("Home" to GIcon.Home, "Files" to GIcon.Folder, "Library" to GIcon.Book)
+                if (!librarySelecting) Row(Modifier.fillMaxWidth().background(T.s1).border(1.dp, T.outline).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    val tabs = listOf("Home" to GIcon.Home, "Library" to GIcon.Book, "Editing" to GIcon.Pencil)
                     tabs.forEachIndexed { i, (label, icon) ->
                         val sel = tab == i
                         Column(Modifier.weight(1f).heightIn(min = 56.dp)
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (sel) T.s4 else Color.Transparent)
                             .clickable { tab = i }
                             .semantics { role = Role.Tab; selected = sel }
                             .padding(vertical = 8.dp),
@@ -240,9 +256,6 @@ fun App(db: Db, viewUri: String?) {
                             Icon(icon, if (sel) T.text else T.text3, 24)
                             Spacer(Modifier.height(4.dp))
                             Txt(label, 11, if (sel) T.text else T.text3, bold = sel)
-                            Spacer(Modifier.height(3.dp))
-                            Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp))
-                                .background(if (sel) T.accent else Color.Transparent))
                         }
                     }
                 }
@@ -315,7 +328,7 @@ fun fmtSize(n: Long): String = when {
 
 @Composable
 fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
-            onType: (String) -> Unit, onDoc: (Doc) -> Unit) {
+            onType: (String) -> Unit, onDoc: (Doc) -> Unit, onSettings: () -> Unit = {}) {
     val recent = remember(refresh) { db.recent() }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
@@ -323,38 +336,35 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                 SerifTxt("GryShelf", 24, T.text)
                 Spacer(Modifier.weight(1f))
                 IconBtn(GIcon.Refresh, "Rescan") { onRescan() }
+                IconBtn(GIcon.Gear, "Settings") { onSettings() }
             }
             if (status.isNotBlank()) Txt(status, 12, T.text2)
             Spacer(Modifier.height(18.dp))
-            SectionLabel("History")
-            Spacer(Modifier.height(10.dp))
-            if (recent.isEmpty()) Txt("Nothing read yet. Open a document from Files or Library.", 14, T.text2)
-        }
-        items(recent) { d -> DocRow(d) { onDoc(d) } }
-        item {
-            Spacer(Modifier.height(16.dp))
-            SectionLabel("Browse by type")
-            Spacer(Modifier.height(10.dp))
-            // type grid stacked 3-wide, icons + names, never side-scroll
-            DOC_TYPES.chunked(3).forEach { row ->
+            // doc-type grid on top (Director swap), colored file icons
+            DOC_TYPES.chunked(4).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     row.forEach { t ->
-                        Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(T.s1)
+                        Column(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(T.s2)
                             .border(1.dp, T.outline, RoundedCornerShape(12.dp))
                             .clickable { onType(t) }
                             .semantics { role = Role.Button }
-                            .padding(vertical = 16.dp),
+                            .padding(vertical = 12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(typeIcon(t), T.icon, 30)
-                            Spacer(Modifier.height(8.dp))
+                            TypeBadge(t)
+                            Spacer(Modifier.height(6.dp))
                             Txt(t, 11, T.text2, bold = true)
                         }
                     }
-                    repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                    repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
                 Spacer(Modifier.height(10.dp))
             }
+            Spacer(Modifier.height(10.dp))
+            SectionLabel("History")
+            Spacer(Modifier.height(10.dp))
+            if (recent.isEmpty()) Txt("Nothing read yet.", 14, T.text2)
         }
+        items(recent) { d -> DocRow(d) { onDoc(d) } }
     }
 }
 
@@ -384,118 +394,21 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
     return out.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
 }
 
-@Composable
-fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit, onRescan: () -> Unit) {
-    val ctx = LocalContext.current
-    val allFiles = remember(refresh) { android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager() }
-    var dir by remember { mutableStateOf<File?>(null) }
-    var showDiag by remember { mutableStateOf(false) }
-    val root = remember { Environment.getExternalStorageDirectory() }
-    val cur = dir ?: root
-    val entries = remember(cur, refresh, allFiles) {
-        if (!allFiles) emptyList() else (cur.listFiles()?.filter { !it.name.startsWith(".") }
-            ?.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() })
-            ?: emptyList())
-    }
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            SerifTxt("Files", 22, T.text)
-            Spacer(Modifier.weight(1f))
-            IconBtn(GIcon.Refresh, "Rescan storage") { onRescan() }
-            IconBtn(GIcon.Plus, "Add folder") { onAddFolder() }
-        }
-        if (!allFiles) {
-            Spacer(Modifier.height(12.dp))
-            Txt("Allow all-files access so GryShelf can scan your whole storage, like WPS. One toggle, no internet involved.", 14, T.text2)
-            Spacer(Modifier.height(12.dp))
-            Btn("Allow all-files access", fill = true) {
-                try {
-                    ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:" + ctx.packageName)))
-                } catch (t: Throwable) {
-                    ErrLog.add("allfiles-settings", t)
-                    try { ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
-                    catch (t2: Throwable) { ErrLog.add("allfiles-settings2", t2) }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Txt("Or grant folders one by one with the plus icon. Granted folders are scanned too.", 13, T.text3)
-        } else {
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (cur.absolutePath != root.absolutePath) {
-                    IconBtn(GIcon.Back, "Up one folder") { dir = cur.parentFile }
-                }
-                Txt(cur.absolutePath.removePrefix(root.absolutePath).ifBlank { "/" }, 13, T.text2, maxLines = 1)
-            }
-            Spacer(Modifier.height(8.dp))
-            LazyColumn {
-                items(entries) { f ->
-                    val type = if (f.isDirectory) null else typeOf(f.name)
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s1).clickable {
-                        if (f.isDirectory) dir = f
-                        else if (type != null) {
-                            val doc = Doc(Uri.fromFile(f).toString(), f.name,
-                                f.name.substringAfterLast('.', ""), type, f.length(), f.lastModified(),
-                                "allfiles", "", "", "", 0, "")
-                            db.upsert(doc); onDoc(db.get(doc.uri) ?: doc)
-                        } else Toast.makeText(ctx, "Unsupported type", Toast.LENGTH_SHORT).show()
-                    }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (f.isDirectory) Icon(GIcon.Folder, T.icon, 28)
-                        else if (type != null) {
-                            val fdoc = remember(f.absolutePath, f.lastModified()) {
-                                db.get(Uri.fromFile(f).toString()) ?: Doc(Uri.fromFile(f).toString(), f.name,
-                                    f.name.substringAfterLast('.', ""), type, f.length(), f.lastModified(), "allfiles", "", "", "", 0, "") }
-                            val tp by produceState("", fdoc.uri, fdoc.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx, fdoc) } }
-                            val fb = remember(tp) { decodeSampled(tp, 160) }
-                            if (fb != null) Image(fb.asImageBitmap(), f.name,
-                                Modifier.size(40.dp, 56.dp).clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
-                            else TypeBadge(type)
-                        } else TypeBadge("FILE")
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Txt(f.name, 15, if (f.isDirectory || type != null) T.text else T.text3,
-                                bold = f.isDirectory, maxLines = 1)
-                            if (f.isFile && f.length() > 0) Txt(fmtSize(f.length()), 12, T.text3)
-                        }
-                        if (f.isDirectory) Icon(GIcon.Chevron, T.text3, 20)
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        Txt("Diagnostics (${ErrLog.count()})", 12, T.text3,
-            modifier = Modifier.clickable { showDiag = true }.heightIn(min=48.dp).padding(vertical = 10.dp))
-    }
-    if (showDiag) {
-        androidx.compose.ui.window.Dialog(onDismissRequest = { showDiag = false }) {
-            Column(Modifier.clip(RoundedCornerShape(16.dp)).background(T.s2).padding(20.dp)
-                .verticalScroll(rememberScrollState())) {
-                Txt("Diagnostics (${ErrLog.count()} errors)", 18, Paper, bold = true)
-                Spacer(Modifier.height(8.dp)); Txt(ErrLog.all(), 12, Paper)
-                Spacer(Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Btn("Copy all", fill = true) {
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("gryshelf-diagnostics", ErrLog.all()))
-                        Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
-                    }
-                    Btn("Close") { showDiag = false }
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
-@Composable fun BookCard(b: Doc, onLongClick: () -> Unit, onClick: () -> Unit) {
-    Column(Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
+@Composable fun BookCard(b: Doc, onLongClick: () -> Unit, selected: Boolean = false, selecting: Boolean = false, onMenu: (() -> Unit)? = null, onClick: () -> Unit) {
+    Column(Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+        .semantics(mergeDescendants = true) {
+            role = Role.Button
+            contentDescription = b.displayTitle +
+                if (selecting) (if (selected) ", selected" else ", not selected") else ""
+            this.selected = selected
+        }) {
         val ctx2 = LocalContext.current
         val thumbPath by produceState(b.coverPath, b.uri, b.mtime) { value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ensureThumb(ctx2, b) } }
         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
         Box(Modifier.fillMaxWidth().aspectRatio(0.68f).clip(RoundedCornerShape(12.dp))
-            .background(T.s2).border(1.dp, T.outline, RoundedCornerShape(12.dp))) {
+            .background(T.s2).border(if (selected) 2.dp else 1.dp,
+                if (selected) T.text else T.outline, RoundedCornerShape(12.dp))) {
             // thumbnail ALWAYS when one exists, incl. inside groups
             if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
                 Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -503,11 +416,25 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
                 Icon(typeIcon(b.type), T.icon, 30)
                 Spacer(Modifier.height(8.dp)); SerifTxt(b.displayTitle, 14, T.text, maxLines = 3)
             }
-            Box(Modifier.align(Alignment.CenterStart).width(3.dp).fillMaxHeight().background(T.s4))
+            if (bmp != null) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                .background(androidx.compose.ui.graphics.Brush.verticalGradient(
+                    listOf(Color.Transparent, Color(0xE6000000))))
+                .padding(horizontal = 8.dp, vertical = 8.dp)) {
+                Txt(b.displayTitle, 12, T.text, bold = true, maxLines = 2)
+            }
             val pct = progressPct(b.progress)
             if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                .background(Color(0xB3101216)).padding(6.dp)) { ProgressBar(pct) }
-            if (pct >= 100) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)
+                .background(Color(0xB3000000)).padding(6.dp)) { ProgressBar(pct) }
+            if (selecting) Box(Modifier.align(Alignment.TopStart).padding(8.dp).size(28.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (selected) T.text else Color(0xB3000000))
+                .border(1.dp, T.text, RoundedCornerShape(999.dp)),
+                contentAlignment = Alignment.Center) {
+                if (selected) Icon(GIcon.Check, T.bg, 16)
+            } else if (onMenu != null) Box(Modifier.align(Alignment.TopEnd)) {
+                MenuBtn("Book options") { onMenu() }
+            }
+            if (pct >= 100 && !selecting) Box(Modifier.align(Alignment.TopEnd).padding(8.dp)
                 .clip(RoundedCornerShape(999.dp)).background(T.s4).padding(6.dp)) {
                 Icon(GIcon.Check, T.text, 14)
             }
@@ -556,7 +483,7 @@ fun FilesTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onAddFolder: () -> Unit
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, onAdd: () -> Unit) {
+fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, onAdd: () -> Unit, onSelecting: (Boolean) -> Unit = {}) {
     val ctx = LocalContext.current
     var localRefresh by remember { mutableStateOf(0) }
     val books = remember(refresh, localRefresh) { db.library() }
@@ -569,9 +496,24 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
     var creatingGroup by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<Group?>(null) }
     var deleting by remember { mutableStateOf<Group?>(null) }
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selecting by remember { mutableStateOf(false) }
+    var addSheet by remember { mutableStateOf(false) }
+    var newGroupForSelection by remember { mutableStateOf(false) }
+    fun exitSelect() { selecting = false; selected = emptySet() }
+    LaunchedEffect(selecting) { onSelecting(selecting) }
+    DisposableEffect(Unit) { onDispose { onSelecting(false) } }
+    fun toggleSelect(b: Doc) {
+        selected = if (b.uri in selected) selected - b.uri else selected + b.uri
+    }
     fun bump(msg: String? = null) { localRefresh++; if (msg != null) Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show() }
 
     val g = openGroup
+    Column(Modifier.fillMaxSize()) {
+    Box(Modifier.weight(1f)) {
+    BackHandler(enabled = selecting || g != null) {
+        if (selecting) exitSelect() else openGroup = null
+    }
     if (g != null) {
         val gdocs = remember(refresh, localRefresh, g.id) { db.groupDocs(g.id) }
         Column(Modifier.fillMaxSize()) {
@@ -584,11 +526,14 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                 IconBtn(GIcon.Plus, "Add books") { onAdd() }
             }
             Spacer(Modifier.height(14.dp))
-            if (gdocs.isEmpty()) EmptyState("No books in this group yet",
-                "Long-press a book in All, then Add to group.")
+            if (gdocs.isEmpty()) EmptyState("No books in this group yet", "")
             LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                items(gdocs) { b -> BookCard(b, onLongClick = { menuDoc = b }) { onDoc(b) } }
+                items(gdocs) { b -> BookCard(b,
+                    onLongClick = { selecting = true; selected = setOf(b.uri) },
+                    selected = b.uri in selected, selecting = selecting,
+                    onMenu = { menuDoc = b }) {
+                    if (selecting) toggleSelect(b) else onDoc(b) } }
             }
         }
     } else Column(Modifier.fillMaxSize()) {
@@ -605,15 +550,17 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
         }
         Spacer(Modifier.height(16.dp))
         if (tab == "All") {
-            if (books.isEmpty()) EmptyState("No books here yet", "Tap the plus to add novels, or rescan from Home.")
+            if (books.isEmpty()) EmptyState("No books here yet", "")
             LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                items(books) { b -> BookCard(b, onLongClick = { menuDoc = b }) { onDoc(b) } }
+                items(books) { b -> BookCard(b,
+                    onLongClick = { selecting = true; selected = setOf(b.uri) },
+                    selected = b.uri in selected, selecting = selecting,
+                    onMenu = { menuDoc = b }) {
+                    if (selecting) toggleSelect(b) else onDoc(b) } }
             }
         } else {
-            if (groups.isEmpty()) EmptyState("No groups yet",
-                "Create a group, or long-press a book in All and choose New group with this book.",
-                "New group") { creatingGroup = true }
+            if (groups.isEmpty()) EmptyState("No groups yet", "", "New group") { creatingGroup = true }
             LazyVerticalGrid(GridCells.Adaptive(104.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)) {
                 items(groups) { grp ->
@@ -632,7 +579,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                                 Icon(GIcon.Folder, T.icon, 30)
                                 Spacer(Modifier.height(8.dp)); SerifTxt(grp.label, 14, T.text, maxLines = 3)
                             }
-                            Box(Modifier.align(Alignment.CenterStart).width(3.dp).fillMaxHeight().background(T.s4))
+                            Box(Modifier.align(Alignment.TopEnd)) { MenuBtn("Group options") { menuGroup = grp } }
                         }
                         Spacer(Modifier.height(8.dp))
                         SerifTxt(grp.label, 14, T.text, maxLines = 2)
@@ -643,6 +590,45 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
         }
     }
 
+    } // content Box
+    if (selecting) {
+        Column(Modifier.fillMaxWidth().background(T.s2).border(1.dp, T.outline)
+            .padding(horizontal = 16.dp, vertical = 10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Txt("${selected.size} selected", 15, T.text, bold = true)
+                Spacer(Modifier.weight(1f))
+                Btn("Select all") {
+                    val pool = if (openGroup != null) db.groupDocs(openGroup!!.id) else books
+                    selected = pool.map { it.uri }.toSet()
+                }
+                Spacer(Modifier.width(8.dp))
+                Btn("Cancel") { exitSelect() }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Btn("Add to group", fill = selected.isNotEmpty()) {
+                    if (selected.isNotEmpty()) addSheet = true
+                }
+                Btn("Done") { exitSelect() }
+            }
+        }
+    }
+    } // root Column: select bar sits at bottom, nav hidden by App
+    if (addSheet) {
+        val items = groups.map { grp -> "${grp.label}  (${grp.count})" to {
+            selected.forEach { uri -> db.addToGroup(grp.id, uri) }
+            val n = selected.size; addSheet = false; exitSelect()
+            bump("$n book${if (n == 1) "" else "s"} added to ${grp.label}")
+        } } + listOf("New group" to { addSheet = false; newGroupForSelection = true })
+        MenuDialog("Add to group", items) { addSheet = false }
+    }
+    if (newGroupForSelection) NameDialog("New group", "", "Create",
+        onDismiss = { newGroupForSelection = false }) { name ->
+        val uris = selected.toList()
+        val gid = db.createGroup(name, uris.firstOrNull())
+        uris.drop(1).forEach { db.addToGroup(gid, it) }
+        newGroupForSelection = false; exitSelect(); bump("Group created")
+    }
     menuDoc?.let { b ->
         val inGroup = openGroup
         val items = mutableListOf<Pair<String, () -> Unit>>()
@@ -813,4 +799,184 @@ fun enrichEpub(ctx: Context, db: Db, uri: String) {
         val oldCover = db.get(uri)?.coverPath ?: ""
         db.setMeta(uri, meta.optString("title"), meta.optString("author"), coverPath.ifBlank { oldCover })
     } catch (t: Throwable) { ErrLog.add("enrich-epub", t) }
+}
+
+// ---------- Editing tab: type lists only, search within tab, no preload ----------
+@Composable
+fun EditingTab(db: Db, refresh: Int, onEdit: (Doc) -> Unit) {
+    var type by remember { mutableStateOf("DOCX") }
+    var query by remember { mutableStateOf("") }
+    var searchOpen by remember { mutableStateOf(false) }
+    val docs = remember(refresh, type, query) {
+        db.byType(type).filter { query.isBlank() ||
+            it.displayTitle.contains(query, true) || it.name.contains(query, true) }
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SerifTxt("Editing", 22, T.text)
+            Spacer(Modifier.weight(1f))
+            IconBtn(GIcon.Search, "Search $type") { searchOpen = !searchOpen; if (!searchOpen) query = "" }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("DOCX", "XLSX", "PDF").forEach { t ->
+                Chip(t, type == t) { type = t; query = "" }
+            }
+        }
+        if (searchOpen) {
+            Spacer(Modifier.height(12.dp))
+            Field(query, "Search $type", Modifier.fillMaxWidth()) { query = it }
+        }
+        Spacer(Modifier.height(12.dp))
+        Txt("${docs.size} $type", 12, T.text3)
+        Spacer(Modifier.height(8.dp))
+        if (docs.isEmpty()) EmptyState("No $type files", "")
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(docs) { d ->
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s2)
+                    .border(1.dp, T.outline, RoundedCornerShape(12.dp))
+                    .clickable { onEdit(d) }
+                    .semantics { role = Role.Button }
+                    .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TypeBadge(d.type)
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f)) {
+                        SerifTxt(d.displayTitle, 16, T.text, maxLines = 1)
+                        Txt(listOf(d.type, fmtSize(d.size),
+                            if (d.mtime > 0) timeAgo(d.mtime) else "")
+                            .filter { it.isNotBlank() }.joinToString("  ·  "),
+                            12, T.text2, maxLines = 1)
+                    }
+                    Icon(GIcon.Pencil, T.icon, 20)
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+// Pressing a document in Editing opens contents + tools; Save and Return
+// live inside the editor (office toolbar / PDF annotate screen).
+@Composable
+fun EditorScreen(db: Db, doc: Doc, onDone: () -> Unit) {
+    val ctx = LocalContext.current
+    var file by remember { mutableStateOf<File?>(null) }
+    var error by remember { mutableStateOf("") }
+    var launched by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(doc.uri) {
+        val parsed = Uri.parse(doc.uri)
+        file = if (parsed.scheme == "file" && parsed.path != null) File(parsed.path!!)
+            else withContext(Dispatchers.IO) { copyToCache(ctx, doc.uri, doc.ext.ifBlank { "bin" }) }
+        if (file == null || !file!!.exists()) error = "Could not open this file."
+    }
+    var pdfLaunchedAt by remember { mutableStateOf(0L) }
+    val pdfLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()) {
+        // SAF copy-back only if the editor actually saved (mtime moved);
+        // AppScope so navigation cannot cancel it.
+        val parsed = Uri.parse(doc.uri); val f = file
+        if (parsed.scheme != "file" && f != null && pdfLaunchedAt > 0 &&
+            f.lastModified() > pdfLaunchedAt) AppScope.launch {
+            val ok = try {
+                    ctx.contentResolver.openOutputStream(parsed, "wt")?.use { out ->
+                        f.inputStream().use { it.copyTo(out) }
+                    } ?: throw IllegalStateException("no output stream")
+                    true
+                } catch (t: Throwable) { ErrLog.add("pdf-copyback", t); false }
+            BgLog.log(ctx, "pdf-edit", "copyback ok=$ok")
+            if (!ok) withContext(Dispatchers.Main) { Toast.makeText(ctx,
+                "Saved copy could not be written back to the original file.",
+                Toast.LENGTH_LONG).show() }
+        }
+        onDone()
+    }
+    Box(Modifier.fillMaxSize().background(T.bg).padding(horizontal = 16.dp, vertical = 12.dp)) {
+        when {
+            error.isNotBlank() -> Column {
+                Txt(error, 15, Paper, bold = true); Spacer(Modifier.height(14.dp))
+                Btn("Return", fill = true) { onDone() }
+            }
+            file == null -> Txt("Opening...", 14, Dim)
+            doc.type == "PDF" -> {
+                LaunchedEffect(file) {
+                    if (!launched) {
+                        launched = true; pdfLaunchedAt = System.currentTimeMillis()
+                        BgLog.log(ctx, "main", "launch pdf-edit")
+                        pdfLauncher.launch(Intent(ctx, PdfEditActivity::class.java)
+                            .putExtra("file", file!!.absolutePath)
+                            .putExtra("title", doc.displayTitle))
+                    }
+                }
+                Txt("Opening...", 14, Dim)
+            }
+            else -> OfficeLauncher(db, doc, file!!, edit = true, onDone = onDone) {}
+        }
+    }
+}
+
+// ---------- Settings: appearance, storage, quiet diagnostics ----------
+@Composable
+fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> Unit) {
+    val ctx = LocalContext.current
+    var logOn by remember { mutableStateOf(BgLog.enabled(ctx)) }
+    var msg by remember { mutableStateOf("") }
+    val allFiles = android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)
+        .verticalScroll(rememberScrollState())) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBtn(GIcon.Back, "Back") { onBack() }
+            Spacer(Modifier.width(8.dp)); SerifTxt("Settings", 22, T.text)
+        }
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("Appearance")
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s2)
+            .border(1.dp, T.outline, RoundedCornerShape(12.dp)).padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Txt("AniTail Black", 15, T.text, bold = true)
+            }
+            Icon(GIcon.Check, T.text, 20)
+        }
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("Storage")
+        Spacer(Modifier.height(10.dp))
+        if (!allFiles) {
+            Btn("Allow all-files access", fill = true) {
+                try {
+                    ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + ctx.packageName)))
+                } catch (t: Throwable) {
+                    try { ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                    catch (t2: Throwable) { ErrLog.add("allfiles-settings", t2) }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Btn("Add folder") { onAddFolder() }
+            Btn("Rescan storage") { onRescan(); msg = "Scanning..." }
+        }
+        Spacer(Modifier.height(22.dp))
+        SectionLabel("Diagnostics")
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(T.s2)
+            .border(1.dp, T.outline, RoundedCornerShape(12.dp)).padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Txt("Background logs", 15, T.text, bold = true, modifier = Modifier.weight(1f))
+            Btn(if (logOn) "On" else "Off", fill = logOn) {
+                logOn = !logOn; BgLog.setEnabled(ctx, logOn)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Btn("Export logs") {
+                val where = BgLog.exportToDownloads(ctx)
+                msg = if (where != null) "Saved to $where" else "Export failed"
+            }
+            Btn("Clear logs") { BgLog.clear(ctx); msg = "Logs cleared" }
+        }
+        if (msg.isNotBlank()) { Spacer(Modifier.height(12.dp)); Txt(msg, 13, T.text2) }
+    }
 }

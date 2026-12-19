@@ -31,6 +31,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -129,7 +133,7 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
                     Spacer(Modifier.weight(1f))
                     IconBtn(GIcon.Close, "Close bookmarks") { showMarks = false }
                 }
-                if (marks.isEmpty()) Txt("None yet. Tap the bookmark icon while reading; it stays even if progress resets.", 12, Dim)
+                if (marks.isEmpty()) Txt("None yet.", 12, Dim)
                 marks.forEach { b ->
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .clickable {
@@ -156,22 +160,14 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             error.isNotBlank() -> Txt(error, 14, Dim)
             file == null -> Txt("Opening...", 14, Dim)
             else -> key(jumpKey, doc.type) { when (doc.type) {
-                "DOCX", "XLSX", "PPTX" -> OfficeLauncher(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
-                        onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
-                "PDF" -> Column(Modifier.fillMaxSize()) {
-                    val pdfCtx = LocalContext.current
-                    if (chromeVisible) Row(Modifier.padding(bottom = 6.dp)) {
-                        Btn("Annotate / Sign / Form") {
-                            pdfCtx.startActivity(Intent(pdfCtx, PdfEditActivity::class.java)
-                                .putExtra("file", file!!.absolutePath)
-                                .putExtra("title", doc.displayTitle))
-                        }
-                    }
-                    Box(Modifier.weight(1f)) {
-                        WebDocReader(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
-                            onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
-                    }
+                "DOCX", "XLSX", "PPTX" -> {
+                    val parsed = Uri.parse(doc.uri)
+                    val officeFile = if (parsed.scheme == "file" && parsed.path != null) File(parsed.path!!) else file!!
+                    OfficeLauncher(db, doc.copy(progress = position), officeFile, jumpTo,
+                        onDone = onBack) { position = it }
                 }
+                "PDF" -> WebDocReader(db, doc.copy(progress = position), file!!, jumpTo, chromeVisible,
+                    onChrome = { v -> if (v) pokeChrome() else chromeVisible = false }) { position = it }
                 "EPUB" -> EpubReader(db, doc.copy(progress = position), file!!,
                     onScrollHide = { chromeVisible = false }) { position = it }
                 else -> TextReader(db, doc, file!!,
@@ -179,8 +175,9 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
             } }
         }
       }
-      if (!chromeVisible) Box(Modifier.align(Alignment.TopCenter).width(72.dp).height(24.dp)
-          .clickable { pokeChrome() }, contentAlignment = Alignment.Center) {
+      if (!chromeVisible) Box(Modifier.align(Alignment.TopCenter).width(120.dp).height(48.dp)
+          .clickable { pokeChrome() }
+          .semantics { role = Role.Button; contentDescription = "Show reader controls" }, contentAlignment = Alignment.Center) {
           Box(Modifier.width(36.dp).height(4.dp).clip(RoundedCornerShape(999.dp)).background(T.s4))
       }
     }
@@ -306,7 +303,7 @@ fun EpubReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
             }
             Spacer(Modifier.height(8.dp))
         }
-        val (bg, fg) = when (theme) { 0 -> "#101216" to "#F4EFE6"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
+        val (bg, fg) = when (theme) { 0 -> "#000000" to "#FFFFFF"; 1 -> "#FAFAF7" to "#1A1A1A"; else -> "#F3E9D2" to "#2B2118" }
         val wrapped = remember(html, fontSize, theme) {
             """<html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; style-src 'unsafe-inline'"><meta name="viewport" content="width=device-width,initial-scale=1">
             <style>body{background:$bg;color:$fg;font-family:serif;font-size:${fontSize}px;line-height:1.67;padding:20px;margin:0}
@@ -569,20 +566,16 @@ fun TextReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
     }
 }
 
-// DOCX/XLSX/PPTX: LibreOffice (OpenPane/LibreOfficeKit, :office process) is
-// primary and auto-launches; the sandboxed WebView engine is the fallback.
-// Returning from the office process lands here (no silent partial success):
-// reopen, switch to fallback, or inspect/export/share the monitor log.
+// DOCX/XLSX/PPTX open in the :office process and auto-launch. Closing or
+// backing out returns straight to the previous list (no return window, no
+// fallback engine). A crash marker distinguishes death from clean close.
 @Composable
 fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null,
-                   chromeVisible: Boolean = true, onChrome: (Boolean) -> Unit = {},
+                   edit: Boolean = false, onDone: () -> Unit,
                    onPosition: (String) -> Unit) {
     val ctx = LocalContext.current
-    var fallback by remember { mutableStateOf(false) }
-    var returned by remember { mutableStateOf(false) }
-    var showLog by remember { mutableStateOf(false) }
-    var logText by remember { mutableStateOf("") }
-    var msg by remember { mutableStateOf("") }
+    var launched by remember { mutableStateOf(false) }
+    var failed by remember { mutableStateOf(false) }
     fun syncProgress() {
         try {
             val lines = File(ctx.filesDir, "office-progress.txt").readText().trim().lines()
@@ -591,55 +584,58 @@ fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null,
             }
         } catch (_: Throwable) {}
     }
+    val scope = rememberCoroutineScope()
+    var launchedAt by remember { mutableStateOf(0L) }
     val officeLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
-        returned = true; syncProgress(); logText = SpikeMonitor.read(ctx)
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { result ->
+        syncProgress()
+        val parsed = Uri.parse(doc.uri)
+        if (parsed.scheme != "file" && file.lastModified() > launchedAt && launchedAt > 0) {
+            AppScope.launch {
+                val ok = try {
+                        ctx.contentResolver.openOutputStream(parsed, "wt")?.use { out ->
+                            file.inputStream().use { it.copyTo(out) }
+                        } ?: throw IllegalStateException("no output stream")
+                        true
+                    } catch (t: Throwable) { ErrLog.add("office-copyback", t); false }
+                BgLog.log(ctx, "office", "copyback ok=$ok")
+                if (!ok) withContext(Dispatchers.Main) { Toast.makeText(ctx,
+                    "Saved copy could not be written back to the original file.",
+                    Toast.LENGTH_LONG).show() }
+            }
+        }
+        // Native death / OOM / early finish: no marker, but clean close is
+        // the only path that sets RESULT_OK.
+        val crashed = File(ctx.filesDir, "office-crash.marker").exists() ||
+            result.resultCode != android.app.Activity.RESULT_OK
+        if (crashed) {
+            BgLog.log(ctx, "office", "returned after crash ext=${doc.type}")
+            Toast.makeText(ctx, "The editor closed unexpectedly. Your file is unchanged unless you saved.",
+                Toast.LENGTH_LONG).show()
+            try { File(ctx.filesDir, "office-crash.marker").delete() } catch (_: Throwable) {}
+        }
+        onDone()
     }
     fun launchOffice() {
-        SpikeMonitor.log(ctx, "main", "launch office ${doc.displayTitle}")
-        SpikeMonitor.sample(ctx, "main-pre-launch")
-        val i = Intent(ctx, OfficeActivity::class.java)
-            .putExtra("file", file.absolutePath).putExtra("title", doc.displayTitle)
-            .putExtra("uri", doc.uri)
-            .putExtra("startPos", jumpTo ?: (doc.progress.substringBefore("/").toIntOrNull() ?: 0))
-        officeLauncher.launch(i)
+        launched = true; failed = false; launchedAt = System.currentTimeMillis()
+        BgLog.log(ctx, "main", "launch office ext=${doc.type} edit=$edit")
+        try {
+            officeLauncher.launch(Intent(ctx, OfficeActivity::class.java)
+                .putExtra("file", file.absolutePath).putExtra("title", doc.displayTitle)
+                .putExtra("uri", doc.uri).putExtra("edit", edit)
+                .putExtra("startPos", jumpTo ?: (doc.progress.substringBefore("/").toIntOrNull() ?: 0)))
+        } catch (t: Throwable) { ErrLog.add("office-launch", t); failed = true }
     }
-    LaunchedEffect(doc.uri, jumpTo) { if (!fallback && !returned) launchOffice() }
-    if (fallback) {
-        WebDocReader(db, doc, file, jumpTo, chromeVisible, onChrome) { onPosition(it) }
-        return
-    }
-    Column(Modifier.fillMaxSize()) {
-        SerifTxt(doc.displayTitle, 18, T.text, maxLines = 2)
-        Spacer(Modifier.height(6.dp))
-        Txt(if (returned) "LibreOffice reader closed. Progress synced. Reopen, or use the WebView fallback if it failed."
-            else "Opening in LibreOffice...", 13, Dim)
-        if (msg.isNotBlank()) { Spacer(Modifier.height(6.dp)); Txt(msg, 12, T.text2) }
-        Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Btn("Open in LibreOffice", fill = true) { returned = false; launchOffice() }
-            Btn("WebView fallback") { fallback = true }
-        }
-        Spacer(Modifier.height(10.dp))
-        SectionLabel("Monitor")
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Btn(if (showLog) "Hide log" else "Monitor log") {
-                showLog = !showLog; if (showLog) logText = SpikeMonitor.read(ctx)
+    LaunchedEffect(doc.uri, jumpTo) { if (!launched) launchOffice() }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        if (failed) {
+            Txt("Could not open this document.", 15, Paper, bold = true)
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Btn("Retry", fill = true) { launchOffice() }
+                Btn("Back") { onDone() }
             }
-            Btn("Export to Downloads") {
-                val where = SpikeMonitor.exportToDownloads(ctx)
-                msg = if (where != null) "Saved to $where" else "Export failed, see monitor log"
-                logText = SpikeMonitor.read(ctx)
-            }
-            Btn("Share log") {
-                val intent = SpikeMonitor.shareIntent(ctx)
-                if (intent != null) ctx.startActivity(Intent.createChooser(intent, "Share monitor log"))
-                else msg = "Share failed, see monitor log"
-            }
-        }
-        if (showLog) Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).background(T.s1).padding(8.dp)) {
-            Txt(logText.ifBlank { "(empty)" }, 10, T.text2)
-        }
+        } else Txt("Opening...", 14, Dim)
     }
 }

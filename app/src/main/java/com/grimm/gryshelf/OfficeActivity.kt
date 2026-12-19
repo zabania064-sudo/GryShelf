@@ -1,8 +1,7 @@
 package com.grimm.gryshelf
 
-// LibreOffice primary (v0.5) + editing (v0.6): DOCX/XLSX edit in :office
-// process via restored LibreOfficeKit JNI surface; PPTX read-only.
-// Monitor overlay + log kept. Fallback WebView reader stays in main process.
+// Office engine in :office process: DOCX/XLSX edit, PPTX read-only.
+// v0.7: focus-race crash fix, no monitor UI, quiet background log.
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -60,29 +59,25 @@ class OfficeActivity : ComponentActivity() {
         val ext = file.extension.lowercase()
         val editable = ext == "docx" || ext == "xlsx"
         EditBus.reset()
-        SpikeMonitor.log(this, "office", "open $title size=${file.length()} ext=$ext editable=$editable")
-        SpikeMonitor.sample(this, "office-open")
-        SpikeMonitor.startWatch(this)
+        BgLog.log(this, "office", "open ext=$ext editable=$editable")
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            SpikeMonitor.log(applicationContext, "CRASH", "${e.javaClass.name}: ${e.message}")
-            SpikeMonitor.stopWatch()
+            BgLog.logSync(applicationContext, "CRASH", "${e.javaClass.name}: ${e.message}\n" + e.stackTraceToString().take(3000))
+            try { File(filesDir, "office-crash.marker").writeText(e.javaClass.name) } catch (_: Throwable) {}
             prevHandler?.uncaughtException(t, e) ?: Process.killProcess(Process.myPid())
         }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
                 background = T.bg, surface = T.s1, onSurface = T.text,
                 primary = T.text, onPrimary = T.bg)) {
-                var showLog by remember { mutableStateOf(false) }
-                var logText by remember { mutableStateOf("") }
                 var msg by remember { mutableStateOf("") }
                 var confirmClose by remember { mutableStateOf(false) }
                 var chromeVisible by remember { mutableStateOf(true) }
                 var chromeTick by remember { mutableStateOf(0) }
                 val keyboard = LocalSoftwareKeyboardController.current
                 val imeFocus = remember { FocusRequester() }
-                LaunchedEffect(chromeVisible, chromeTick, showLog, EditBus.editing) {
-                    if (chromeVisible && !showLog && !EditBus.editing) {
+                LaunchedEffect(chromeVisible, chromeTick, EditBus.editing) {
+                    if (chromeVisible && !EditBus.editing) {
                         kotlinx.coroutines.delay(1200); chromeVisible = false
                     }
                 }
@@ -92,7 +87,7 @@ class OfficeActivity : ComponentActivity() {
                 fun doSave(thenClose: Boolean) {
                     val temp = File(cacheDir, "edit-save.$ext")
                     EditBus.saveTo(temp, ext) { ok, err ->
-                        if (!ok) { msg = err; SpikeMonitor.log(this@OfficeActivity, "edit", "save failed $err"); return@saveTo }
+                        if (!ok) { msg = err; BgLog.log(this@OfficeActivity, "edit", "save failed"); return@saveTo }
                         try {
                             // keep one .bak of the pre-edit original, atomic replace
                             val bak = File(file.parentFile, file.name + ".bak")
@@ -103,47 +98,49 @@ class OfficeActivity : ComponentActivity() {
                             check(staging.renameTo(file)) { "atomic rename failed" }
                             EditBus.dirty = false
                             msg = "Saved"
-                            SpikeMonitor.log(this@OfficeActivity, "edit", "saved ${file.length()} bytes bak=${bak.exists()}")
-                            SpikeMonitor.sample(this@OfficeActivity, "edit-save")
+                            BgLog.log(this@OfficeActivity, "edit", "save ok")
                             if (thenClose) closeOffice()
                         } catch (t: Throwable) {
                             msg = "Save failed: ${t.message}"
-                            SpikeMonitor.log(this@OfficeActivity, "edit", "replace failed ${t.message}")
+                            BgLog.log(this@OfficeActivity, "edit", "save replace failed")
                         }
                     }
                 }
-                LaunchedEffect(EditBus.tapTick) {
-                    if (EditBus.editing && EditBus.tapTick > 0) { imeFocus.requestFocus(); keyboard?.show() }
+                // Focus AFTER composition: the IME field only exists while
+                // editing; requesting synchronously in the Edit click threw
+                // FocusRequester-not-initialized and killed :office (5/5).
+                fun requestIme() { runCatching { imeFocus.requestFocus() }; keyboard?.show() }
+                LaunchedEffect(EditBus.editing, EditBus.tapTick) {
+                    if (EditBus.editing) requestIme()
+                }
+                LaunchedEffect(Unit) {
+                    if (intent.getBooleanExtra("edit", false) && editable) {
+                        EditBus.editing = true; chromeVisible = true
+                    }
                 }
                 BackHandler { requestClose() }
                 Box(Modifier.fillMaxSize().background(T.bg)) {
                 Column(Modifier.fillMaxSize().padding(8.dp)) {
                     if (chromeVisible || EditBus.editing) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        IconBtn(GIcon.Back, "Back") { requestClose() }
+                        IconBtn(GIcon.Back, "Return") { requestClose() }
                         Column(Modifier.weight(1f)) {
                             Txt(title + if (EditBus.dirty) " •" else "", 14, Paper, bold = true, maxLines = 1)
                             Txt(when {
-                                EditBus.editing -> "Editing · tap text or cell, type to change"
-                                editable -> "LibreOffice · tap Edit to change this file"
-                                else -> "LibreOffice · read-only"
+                                EditBus.editing -> "Editing"
+                                editable -> ext.uppercase()
+                                else -> ext.uppercase() + " · read-only"
                             }, 10, Dim)
                         }
                         if (editable) Btn(if (EditBus.editing) "Done" else "Edit", fill = EditBus.editing) {
                             EditBus.editing = !EditBus.editing
                             chromeVisible = true; chromeTick++
-                            if (EditBus.editing) { imeFocus.requestFocus(); keyboard?.show() }
-                            else keyboard?.hide()
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Btn(if (showLog) "Hide log" else "Monitor") {
-                            showLog = !showLog; chromeTick++
-                            if (showLog) logText = SpikeMonitor.read(this@OfficeActivity)
+                            if (!EditBus.editing) keyboard?.hide()
                         }
                     }
                     if (EditBus.editing) {
                         EditToolbar(
                             isSheet = ext == "xlsx",
-                            onKeyboard = { imeFocus.requestFocus(); keyboard?.show() },
+                            onKeyboard = { requestIme() },
                             onSave = { doSave(false) },
                             onCopy = {
                                 EditBus.copySelection { s ->
@@ -165,30 +162,6 @@ class OfficeActivity : ComponentActivity() {
                     }
                     if ((msg.isNotBlank() || EditBus.status.isNotBlank()) && (chromeVisible || EditBus.editing))
                         Txt(msg.ifBlank { EditBus.status }, 12, T.text2)
-                    if (showLog) {
-                        Column(Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState())
-                            .background(T.s1).padding(8.dp)) {
-                            Txt(logText.ifBlank { "(empty)" }, 10, T.text2)
-                        }
-                        Row {
-                            Btn("Refresh") { logText = SpikeMonitor.read(this@OfficeActivity) }
-                            Spacer(Modifier.width(8.dp))
-                            Btn("Export to Downloads") {
-                                val where = SpikeMonitor.exportToDownloads(this@OfficeActivity)
-                                msg = if (where != null) "Saved to $where" else "Export failed, see log"
-                                logText = SpikeMonitor.read(this@OfficeActivity)
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Btn("Share log") {
-                                val intent = SpikeMonitor.shareIntent(this@OfficeActivity)
-                                if (intent != null) startActivity(
-                                    android.content.Intent.createChooser(intent, "Share monitor log"))
-                                else msg = "Share failed, see log"
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            Btn("Clear") { SpikeMonitor.clear(this@OfficeActivity); logText = "" }
-                        }
-                    }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
                     OfficePreview(
                         file = file,
@@ -204,8 +177,6 @@ class OfficeActivity : ComponentActivity() {
                             LaunchedEffect(nav.index, nav.count) {
                                 val pos = if (nav.count > 0) "${nav.index}/${nav.count}" else "${nav.index}"
                                 try { File(filesDir, "office-progress.txt").writeText(docUri + "\n" + pos) } catch (_: Throwable) {}
-                                SpikeMonitor.log(this@OfficeActivity, "office",
-                                    "pos=$pos sheet=${nav.sheetName} zoom=${nav.zoomPercent}% openMs=${System.currentTimeMillis() - startedAt}")
                             }
                             if (chromeVisible || EditBus.editing) Row(Modifier.fillMaxWidth().padding(6.dp),
                                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -240,8 +211,9 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
                 if (!chromeVisible && !EditBus.editing) Box(Modifier.align(androidx.compose.ui.Alignment.TopCenter)
-                    .width(72.dp).height(24.dp)
-                    .clickable { chromeVisible = true; chromeTick++ },
+                    .width(120.dp).height(48.dp)
+                    .clickable { chromeVisible = true; chromeTick++ }
+                    .semantics { role = Role.Button; contentDescription = "Show reader controls" },
                     contentAlignment = androidx.compose.ui.Alignment.Center) {
                     Box(Modifier.width(36.dp).height(4.dp)
                         .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
@@ -290,7 +262,7 @@ class OfficeActivity : ComponentActivity() {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            ToolBtn("Save", "Save document") { onSave() }
+            ToolBtn("Save", "Save document", active = EditBus.dirty) { onSave() }
             ToolBtn("⌨", "Show keyboard") { onKeyboard() }
             ToolBtn("Undo", "Undo") { EditBus.uno(".uno:Undo") }
             ToolBtn("Redo", "Redo") { EditBus.uno(".uno:Redo") }
@@ -340,15 +312,11 @@ class OfficeActivity : ComponentActivity() {
     }
 
     private fun closeOffice() {
-        SpikeMonitor.stopWatch()
-        SpikeMonitor.sample(this, "office-close")
-        SpikeMonitor.log(this, "office", "close, killing :office process pid=${Process.myPid()}")
+        BgLog.log(this, "office", "close clean")
+        try { File(filesDir, "office-crash.marker").delete() } catch (_: Throwable) {}
         setResult(Activity.RESULT_OK)
         finish()
         Thread { Thread.sleep(150); Process.killProcess(Process.myPid()) }.start()
     }
-    override fun onDestroy() {
-        SpikeMonitor.stopWatch()
-        super.onDestroy()
-    }
+    override fun onDestroy() { super.onDestroy() }
 }

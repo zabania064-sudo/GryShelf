@@ -93,7 +93,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var pagePts by remember { mutableStateOf(Size(612f, 792f)) }
     var mode by remember { mutableStateOf("Note") }
-    var msg by remember { mutableStateOf("Pick a tool, then tap or draw on the page. Save writes into the PDF.") }
+    var msg by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf<List<Pending>>(emptyList()) }
     var noteAt by remember { mutableStateOf<Offset?>(null) }
     var noteText by remember { mutableStateOf("") }
@@ -233,10 +233,9 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     Box(Modifier.fillMaxSize().background(T.bg)) {
         Column(Modifier.fillMaxSize().padding(8.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                IconBtn(GIcon.Back, "Back") { if (dirty) confirmClose = true else onClose() }
+                IconBtn(GIcon.Back, "Return") { if (dirty) confirmClose = true else onClose() }
                 Column(Modifier.weight(1f)) {
                     Txt(title + if (dirty) " •" else "", 14, Paper, bold = true, maxLines = 1)
-                    Txt("Annotate, fill forms, sign. Existing text stays as-is.", 10, Dim)
                 }
                 Btn(if (saving) "Saving..." else "Save", fill = dirty) { if (!saving) save(false) }
             }
@@ -348,7 +347,6 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     } else Txt("Rendering page...", 14, Dim)
                 }
                 if (mode == "Sign") {
-                    Txt("Draw signature, then tap the page where it goes", 12, Dim)
                     Box(Modifier.fillMaxWidth().height(140.dp).background(Color.White, RoundedCornerShape(12.dp))) {
                         Canvas(Modifier.fillMaxSize().pointerInput(Unit) {
                             detectDragGestures(
