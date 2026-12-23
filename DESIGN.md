@@ -5,10 +5,15 @@ Elevation front-lighter: bg #121212, surface #1A1A1A, raised #242424, sheet #2E2
 Accent exactly 3 spots per screen: active tab/headline word, primary button, one shape
 (progress/selection). Never accent body text. Danger Ember #E4632A.
 Type: BIERIKA display intended, license UNVERIFIED, not bundled; substitute is system
-sans semibold tight tracking for wordmark/titles, labeled here and in Settings credits.
+sans semibold tight tracking for wordmark/titles, labeled here only; Settings About stays user-facing.
 Body Inter intended; system sans body until Inter subset is vendored with license.
 Icons: Lucide-style hand-drawn vector glyphs, 24dp in 48dp hits, stroke round.
-Buttons: primary 56dp Glacier fill Basalt label, text about half button height.
+Buttons: primary 52dp Glacier fill Basalt label, 17sp cap (half-height rule capped,
+never display size), consistent min width, wide only where full-width named.
+Secondary actions are Bone-on-raised chips with 48dp hits, never taupe text links.
+File badges: Bone/Glacier duotone page, muted type-color dot only.
+Headers: one 24sp title scale/baseline every tab; indexed status on Shelf only.
+Search: filled container, icon, Bone placeholder; empty query is neutral.
 Proximity: 4/8 inside group, 16/24 between groups, heading 24 above / 8 below.
 Tabs: Shelf/Recent/Groups/Search/Settings, swipe + tap equivalent, indicator tracks finger.
 

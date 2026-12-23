@@ -46,8 +46,8 @@ object T {
 // v0.7.5: unreferenced tokens pruned (boxed radii/pads the de-box retired);
 // every entry below has at least one live reference.
 object Tok {
-    val brandTitle = 17; val screenTitle = 20; val brandSub = 10
-    val tileGap = 10.dp; val tilePadV = 12.dp; val tileLabel = 10
+    val brandTitle = 17; val screenTitle = 24; val brandSub = 10
+    val tileGap = 8.dp; val tilePadV = 12.dp; val tileLabel = 11
     val histGap = 14.dp; val histCoverW = 52.dp; val histCoverH = 74.dp
     val histTitle = 14; val histMeta = 11; val progressH = 4.dp
     val libGapX = 12.dp; val libGapY = 14.dp; val coverTitle = 13
@@ -57,14 +57,14 @@ object Tok {
     val toolBtn = 36.dp
     val formulaText = 13
     val editorTitle = 15; val editorSub = 10
-    val navIcon = 20; val navLabel = 10
-    val searchPadV = 11.dp; val searchText = 13
+    val navIcon = 24; val navLabel = 12
+    val searchPadV = 14.dp; val searchText = 15
 }
 // mockup .badge[data-t] exact (gryshelf-redesign-mockup.html)
 fun typeColor(type: String): Color = when (type) {
-    "PDF" -> Color(0xFFD63A2F); "DOCX" -> Color(0xFF2B579A); "XLSX" -> Color(0xFF217346)
-    "PPTX" -> Color(0xFFD24726); "EPUB" -> Color(0xFF6C4AB6); "MD" -> Color(0xFF24292F)
-    "TXT" -> Color(0xFF6B7280); else -> Color(0xFF8A8F98)
+    "PDF" -> Color(0xFFC07A6B); "DOCX" -> Color(0xFF7FA8C9); "XLSX" -> Color(0xFF7FB08E)
+    "PPTX" -> Color(0xFFC98A6B); "EPUB" -> Color(0xFFA79BC4); "MD" -> Color(0xFF9A9484)
+    "TXT" -> Color(0xFFB8B2A4); else -> Color(0xFF9A9484)
 }
 // legacy aliases (Readers.kt) mapped to tokens
 val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
@@ -88,65 +88,65 @@ val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
     return src to if (pressed) 0.97f else 1f
 }
 
-// v0.7.4 de-box (Director): interactable words and letters, not boxes.
-// A tab is a word; selection is weight + a 2dp underline, never a filled pill.
-@Composable fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
+// v0.8.1: selection chip, Bone fill selected, raised unselected.
+@Composable fun Chip(label: String, selected: Boolean, fillWidth: Boolean = true, onClick: () -> Unit) {
     val (src, scale) = pressScale()
-    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+    Box((if (fillWidth) Modifier.fillMaxWidth() else Modifier).heightIn(min = 48.dp)
+        .graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(999.dp)).background(if (selected) T.text else T.s2)
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Tab; this.selected = selected }
-        .padding(horizontal = 14.dp, vertical = Tok.segBtnPadV), contentAlignment = Alignment.Center) {
-        Column(Modifier.width(IntrinsicSize.Max), horizontalAlignment = Alignment.CenterHorizontally) {
-            Txt(label, 13, if (selected) T.text else T.text2, bold = selected)
-            Spacer(Modifier.height(4.dp))
-            Box(Modifier.fillMaxWidth().height(2.dp)
-                .background(if (selected) T.accent else Color.Transparent))
-        }
+        .padding(horizontal = 18.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+        Txt(label, 14, if (selected) T.onAccent else T.text, bold = selected)
     }
 }
 
 // Flat word-tab row over one hairline; no seg container.
 @Composable fun SegRow(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
-    Column(modifier) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), content = content)
-        Hairline()
-    }
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
 @Composable fun Hairline(modifier: Modifier = Modifier) {
     Box(modifier.fillMaxWidth().height(1.dp).background(T.outline))
 }
 
-// The one interactable-word action: Save / Discard / Cancel / OK / Edit...
-// Primary (or selected) = white semibold word + underline. Secondary =
-// muted word. Danger = red word. No fill, no border, no pill, ever.
-// 48dp touch target kept; press feedback is the scale, not a box flash.
+// Action chip: primary Glacier 52dp/17sp (same as Btn fill), secondary Bone-on-s4 48dp.
 @Composable fun WordAction(label: String, modifier: Modifier = Modifier,
                           primary: Boolean = false, danger: Boolean = false,
                           enabled: Boolean = true, onClick: () -> Unit) {
     val (src, scale) = pressScale()
-    val color = when {
-        !enabled -> T.text3
-        danger -> T.danger
-        primary -> T.accent
-        else -> T.text2
-    }
-    Box(modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+    val bg = when { !enabled -> T.s1; primary -> T.accent; else -> T.s4 }
+    val fg = when { !enabled -> T.text3; danger -> T.danger; primary -> T.onAccent; else -> T.text }
+    Box(modifier.heightIn(min = if (primary) 52.dp else 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(if (primary) 14.dp else 999.dp)).background(bg)
         .clickable(interactionSource = src, indication = null, enabled = enabled) { onClick() }
         .semantics { role = Role.Button; contentDescription = label }
-        .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-        Column(Modifier.width(IntrinsicSize.Max), horizontalAlignment = Alignment.CenterHorizontally) {
-            Txt(label, 14, color, bold = primary || danger, maxLines = 1)
-            Spacer(Modifier.height(3.dp))
-            Box(Modifier.fillMaxWidth().height(2.dp)
-                .background(if (primary && enabled) T.accent else Color.Transparent))
+        .padding(horizontal = 14.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+        Txt(label, if (primary) 17 else 15, fg, bold = primary || danger, maxLines = 1)
+    }
+}
+
+@Composable fun ToggleChip(label: String, on: Boolean, onClick: () -> Unit) {
+    val (src, scale) = pressScale()
+    Row(Modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(999.dp)).background(T.s2)
+        .clickable(interactionSource = src, indication = null) { onClick() }
+        .semantics { role = Role.Switch; selected = on; contentDescription = "$label ${if (on) "on" else "off"}" }
+        .padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Txt(if (on) "On" else "Off", 14, T.text, bold = true)
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.size(44.dp, 26.dp).clip(RoundedCornerShape(999.dp))
+            .background(if (on) T.accent else T.s4)) {
+            Box(Modifier.align(if (on) Alignment.CenterEnd else Alignment.CenterStart)
+                .padding(horizontal = 3.dp).size(20.dp).clip(RoundedCornerShape(999.dp))
+                .background(if (on) T.onAccent else T.text2))
         }
     }
 }
 
 // Proper dialogue window (AlertDialog shape): one raised surface, title,
 // short body text, then caller content ending in right-aligned word
-// actions. No bordered card-in-a-scrim, no filled buttons inside.
+// actions.
 @Composable fun DialogueWindow(title: String, body: String? = null,
                               onDismiss: () -> Unit,
                               content: @Composable ColumnScope.() -> Unit) {
@@ -177,18 +177,19 @@ fun typeIcon(type: String): GIcon = when (type) {
 @Composable fun TypeBadge(type: String, compact: Boolean = false,
                            w: androidx.compose.ui.unit.Dp = 48.dp,
                            h: androidx.compose.ui.unit.Dp = 60.dp) {
-    // WPS-style colored page badge, drawn, no trademark logos.
-    // compact = icon only: the tile/row label carries the type name once.
-    Box(Modifier.size(w, h).clip(RoundedCornerShape(6.dp)).background(typeColor(type))) {
-        Box(Modifier.align(Alignment.TopEnd).size(12.dp).background(Color(0x55FFFFFF)))
+    // Bone/Glacier duotone page; file type survives as one muted dot.
+    Box(Modifier.size(w, h).clip(RoundedCornerShape(8.dp)).background(T.s2)) {
+        Box(Modifier.align(Alignment.TopEnd).size(12.dp).background(T.s4))
         if (compact) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Icon(typeIcon(type), Color.White, 20)
+            Icon(typeIcon(type), T.text, 22)
         } else Column(Modifier.fillMaxSize().padding(vertical = 7.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween) {
-            Icon(typeIcon(type), Color.White, 22)
-            Txt(type.take(4), 9, Color.White, bold = true)
+            Icon(typeIcon(type), T.text, 22)
+            Txt(type.take(4), 9, T.text2, bold = true)
         }
+        Box(Modifier.align(Alignment.BottomEnd).padding(5.dp).size(7.dp)
+            .clip(RoundedCornerShape(999.dp)).background(typeColor(type)))
     }
 }
 @Composable fun IconBtn(kind: GIcon, desc: String, tint: Color = T.text2, onClick: () -> Unit) {
@@ -217,13 +218,15 @@ fun typeIcon(type: String): GIcon = when (type) {
 }
 
 @Composable fun EmptyState(title: String, body: String, action: String? = null, onAction: (() -> Unit)? = null) {
-    Column(Modifier.fillMaxWidth().padding(vertical = 40.dp, horizontal = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(GIcon.Book, T.text3, 44)
-        Spacer(Modifier.height(16.dp)); Txt(title, 20, T.text, bold = true)
-        Spacer(Modifier.height(8.dp)); Txt(body, 14, T.text2)
+    Column(Modifier.fillMaxWidth().heightIn(min = 340.dp).padding(vertical = 32.dp, horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center) {
+        Box(Modifier.size(88.dp).clip(RoundedCornerShape(999.dp)).background(T.s2),
+            contentAlignment = Alignment.Center) { Icon(GIcon.Book, T.text2, 48) }
+        Spacer(Modifier.height(18.dp)); Txt(title, 20, T.text, bold = true)
+        if (body.isNotBlank()) { Spacer(Modifier.height(8.dp)); Txt(body, 14, T.text2) }
         if (action != null && onAction != null) {
-            Spacer(Modifier.height(20.dp)); Btn(action, fill = true) { onAction() }
+            Spacer(Modifier.height(20.dp)); Btn(action, Modifier.widthIn(min = 200.dp), fill = true) { onAction() }
         }
     }
 }

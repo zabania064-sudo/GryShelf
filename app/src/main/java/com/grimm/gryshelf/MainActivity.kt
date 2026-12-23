@@ -108,30 +108,39 @@ sealed class Screen {
          maxLines = maxLines, overflow = TextOverflow.Ellipsis,
         style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size*1.4).sp, fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal))
 }
-// Brief #2: primary = 56dp Glacier fill, Basalt label, text about half the
-// button height. Secondary stays an interactable word.
-@Composable fun Btn(label: String, modifier: Modifier = Modifier, fill: Boolean = false, onClick: () -> Unit) {
+// Brief #2 primary, v0.8.1 capped: 52dp Glacier, 17sp label.
+@Composable fun Btn(label: String, modifier: Modifier = Modifier, fill: Boolean = false, wide: Boolean = false, onClick: () -> Unit) {
     if (!fill) { WordAction(label, modifier, onClick = onClick); return }
     val (src, scale) = pressScale()
-    Box(modifier.heightIn(min = 56.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(16.dp)).background(T.accent)
+    Box(modifier.then(if (wide) Modifier.fillMaxWidth() else Modifier)
+        .heightIn(min = 52.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(14.dp)).background(T.accent)
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Button; contentDescription = label }
-        .padding(horizontal = 24.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-        Txt(label, 26, T.onAccent, bold = true, maxLines = 1)
+        .padding(horizontal = 20.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+        // Half-height rule, capped: 17sp in a 52dp button, never display size.
+        Txt(label, 17, T.onAccent, bold = true, maxLines = 1)
     }
 }
-// Underline field: letters over a hairline, no search-box container.
-@Composable fun Field(value: String, hint: String, modifier: Modifier = Modifier, minLines: Int = 1, onChange: (String) -> Unit) {
-    Column(modifier) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .padding(horizontal = 2.dp, vertical = Tok.searchPadV)) {
-            if (value.isEmpty()) Txt(hint, Tok.searchText, Dim)
+// Filled field container: visible affordance, Bone placeholder, optional icon.
+@Composable fun TabHeader(title: String, action: (@Composable () -> Unit)? = null) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+        SerifTxt(title, Tok.screenTitle, T.text)
+        Spacer(Modifier.weight(1f))
+        if (action != null) action()
+    }
+}
+@Composable fun Field(value: String, hint: String, modifier: Modifier = Modifier, minLines: Int = 1, icon: GIcon? = null, onChange: (String) -> Unit) {
+    Row(modifier.clip(RoundedCornerShape(14.dp)).background(T.s4)
+        .heightIn(min = 52.dp).padding(horizontal = 14.dp, vertical = Tok.searchPadV),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) { Icon(icon, T.text2, 22); Spacer(Modifier.width(10.dp)) }
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) Txt(hint, Tok.searchText, T.text2, maxLines = 1)
             BasicTextField(value, onChange, Modifier.fillMaxWidth().heightIn(min = (minLines * 20).dp),
                 textStyle = TextStyle(color = Paper, fontSize = Tok.searchText.sp),
                 cursorBrush = androidx.compose.ui.graphics.SolidColor(T.text))
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
     }
 }
 
@@ -274,8 +283,8 @@ fun App(db: Db, viewUri: String?) {
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val tabW = (maxWidth - 8.dp - 32.dp) / 5
                             val pos = pager.currentPage + pager.currentPageOffsetFraction
-                            Box(Modifier.offset(x = 4.dp + (tabW + 8.dp) * pos + tabW * 0.22f)
-                                .width(tabW * 0.56f).height(3.dp)
+                            Box(Modifier.padding(top = 5.dp).offset(x = 4.dp + (tabW + 8.dp) * pos + tabW * 0.18f)
+                                .width(tabW * 0.64f).height(4.dp)
                                 .clip(RoundedCornerShape(999.dp)).background(T.accent))
                         }
                         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -288,9 +297,9 @@ fun App(db: Db, viewUri: String?) {
                                     .semantics { role = Role.Tab; selected = sel; contentDescription = label }
                                     .padding(vertical = 6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Icon(icon, if (sel) T.text else T.text3, 24)
+                                    Icon(icon, if (sel) T.text else T.text2, 24)
                                     Spacer(Modifier.height(4.dp))
-                                    Txt(label, 11, if (sel) T.text else T.text3, bold = sel, maxLines = 1)
+                                    Txt(label, Tok.navLabel, if (sel) T.text else T.text2, bold = sel, maxLines = 1)
                                 }
                             }
                         }
@@ -362,17 +371,8 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
     val recent = remember(refresh) { db.recent() }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
-            Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(GIcon.Book, T.text, 26)
-                Spacer(Modifier.width(10.dp))
-                Column {
-                    SerifTxt("GryShelf", 28, T.text)
-                    Txt("Shelf", 14, T.text2, bold = true)
-                }
-                Spacer(Modifier.weight(1f))
-                IconBtn(GIcon.Refresh, "Rescan") { onRescan() }
-            }
-            if (status.isNotBlank()) Txt(status, 11, T.text3)
+            TabHeader("Shelf") { IconBtn(GIcon.Refresh, "Rescan") { onRescan() } }
+            if (status.isNotBlank()) Txt(status, 12, T.text2)
             // Resume first: top task, 1 tap (HCI-39). Accent spots on this
             // screen: Shelf word, Continue button, progress bar.
             recent.firstOrNull()?.let { last ->
@@ -386,7 +386,7 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                         Spacer(Modifier.height(4.dp))
                         Txt(progressLabel(last), 12, T.text3, maxLines = 1)
                         Spacer(Modifier.height(8.dp))
-                        Btn("Continue", fill = true) { onDoc(last) }
+                        Btn("Continue", fill = true, wide = true) { onDoc(last) }
                     }
                 }
             }
@@ -395,18 +395,17 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
             DOC_TYPES.chunked(4).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tok.tileGap)) {
                     row.forEach { t ->
-                        Column(Modifier.weight(1f)
+                        Column(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).background(T.s1)
                             .clickable { onType(t) }
                             .semantics { role = Role.Button; contentDescription = "$t files" }
                             .padding(vertical = Tok.tilePadV),
                             horizontalAlignment = Alignment.CenterHorizontally) {
                             // icon-only badge: type name appears once, as the tile label
-                            TypeBadge(t, compact = true, w = 34.dp, h = 42.dp)
+                            TypeBadge(t, compact = true, w = 40.dp, h = 48.dp)
                             Spacer(Modifier.height(7.dp))
                             Txt(t, Tok.tileLabel, T.text2, bold = true)
                         }
                     }
-                    repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
                 Spacer(Modifier.height(Tok.tileGap))
             }
@@ -580,7 +579,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", initialTab: String = "
                     SerifTxt(g.label, Tok.screenTitle, T.text, maxLines = 1)
                     Txt("${gdocs.size} book${if (gdocs.size == 1) "" else "s"}", 12, T.text2)
                 }
-                WordAction("Add books", primary = true) { onAdd() }
+                WordAction("Add books") { onAdd() }
             }
             Spacer(Modifier.height(14.dp))
             if (gdocs.isEmpty()) EmptyState("No books in this group yet", "")
@@ -594,19 +593,18 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", initialTab: String = "
             }
         }
     } else Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            SerifTxt(if (tab == "Groups") "Groups" else "Library", Tok.screenTitle, T.text)
-            Spacer(Modifier.weight(1f))
-            if (tab == "Groups") WordAction("New group") { creatingGroup = true }
-            Spacer(Modifier.width(8.dp))
-            WordAction("Add books", primary = true) { onAdd() }
+        TabHeader(if (tab == "Groups") "Groups" else "Library")
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (tab == "Groups") Btn("New group", Modifier.weight(1f), fill = true) { creatingGroup = true }
+            WordAction("Add books", Modifier.weight(1f)) { onAdd() }
         }
-        if (status.isNotBlank()) Txt(status, 12, T.text2)
-        Spacer(Modifier.height(14.dp))
-        SegRow(Modifier.fillMaxWidth()) {
-            listOf("All", "Groups").forEach { f ->
-                Box(Modifier.weight(1f)) { Chip(f, tab == f) { tab = f } }
-            }
+        if (status.isNotBlank() && !status.startsWith("Indexed")) {
+            Spacer(Modifier.height(8.dp)); Txt(status, 12, T.text2)
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("All", "Groups").forEach { f -> Chip(f, tab == f, fillWidth = false) { tab = f } }
         }
         Spacer(Modifier.height(16.dp))
         if (tab == "All") {
@@ -620,7 +618,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", initialTab: String = "
                     if (selecting) toggleSelect(b) else onDoc(b) } }
             }
         } else {
-            if (groups.isEmpty()) EmptyState("No groups yet", "", "New group") { creatingGroup = true }
+            if (groups.isEmpty()) EmptyState("No groups yet", "Create one with New group above, then add books to it.")
             LazyVerticalGrid(GridCells.Fixed(2), horizontalArrangement = Arrangement.spacedBy(Tok.libGapX),
                 verticalArrangement = Arrangement.spacedBy(Tok.libGapY)) {
                 items(groups) { grp ->
@@ -867,8 +865,8 @@ fun enrichEpub(ctx: Context, db: Db, uri: String) {
 fun RecentTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit) {
     val recent = remember(refresh) { db.recent(50) }
     Column(Modifier.fillMaxSize()) {
-        SerifTxt("Recent", Tok.screenTitle, T.text)
-        Spacer(Modifier.height(16.dp))
+        TabHeader("Recent")
+        Spacer(Modifier.height(8.dp))
         if (recent.isEmpty()) EmptyState("Nothing opened yet", "Open a file from the Shelf and it lands here.")
         LazyColumn(Modifier.fillMaxSize()) {
             items(recent) { d ->
@@ -888,13 +886,19 @@ fun SearchTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit)
     var query by remember { mutableStateOf("") }
     val results = remember(refresh, query) { db.search(query.trim()) }
     Column(Modifier.fillMaxSize()) {
-        SerifTxt("Search", Tok.screenTitle, T.text)
-        Spacer(Modifier.height(16.dp))
+        TabHeader("Search")
+        Spacer(Modifier.height(8.dp))
         Txt("File name", 13, T.text2, bold = true)
         Spacer(Modifier.height(4.dp))
-        Field(query, "Search your shelf", Modifier.fillMaxWidth()) { query = it }
+        Field(query, "Search your shelf", Modifier.fillMaxWidth(), icon = GIcon.Search) { query = it }
         Spacer(Modifier.height(16.dp))
-        if (results.isEmpty()) EmptyState("No matches", "Try a shorter name.", "Clear search") { query = "" }
+        if (query.isBlank() && results.isNotEmpty()) {
+            SectionLabel("Recent"); Spacer(Modifier.height(8.dp))
+        }
+        if (results.isEmpty()) {
+            if (query.isBlank()) EmptyState("Search your shelf", "Type part of a file name to find a document.")
+            else EmptyState("No matches", "Try a shorter name.", "Clear search") { query = "" }
+        }
         LazyColumn(Modifier.fillMaxSize()) {
             items(results) { d ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1039,11 +1043,11 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
     Column(Modifier.fillMaxSize()
         .then(if (embedded) Modifier else Modifier.padding(horizontal = 20.dp, vertical = 16.dp))
         .verticalScroll(rememberScrollState())) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (!embedded) { IconBtn(GIcon.Back, "Back") { onBack() }; Spacer(Modifier.width(8.dp)) }
+        if (embedded) TabHeader("Settings") else Row(verticalAlignment = Alignment.CenterVertically) {
+            IconBtn(GIcon.Back, "Back") { onBack() }; Spacer(Modifier.width(8.dp))
             SerifTxt("Settings", Tok.screenTitle, T.text)
         }
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(14.dp))
         SectionLabel("Appearance")
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth().padding(vertical = 14.dp),
@@ -1058,7 +1062,7 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         SectionLabel("Storage")
         Spacer(Modifier.height(10.dp))
         if (!allFiles) {
-            Btn("Allow all-files access", fill = true) {
+            Btn("Allow all-files access", fill = true, wide = true) {
                 try {
                     ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + ctx.packageName)))
@@ -1070,30 +1074,30 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
             Spacer(Modifier.height(10.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Btn("Add folder") { onAddFolder() }
-            Btn("Rescan storage") { onRescan(); msg = "Scanning..." }
+            Btn("Add folder", Modifier.weight(1f)) { onAddFolder() }
+            Btn("Rescan storage", Modifier.weight(1f)) { onRescan(); msg = "Scanning..." }
         }
         Spacer(Modifier.height(22.dp))
         SectionLabel("About")
         Spacer(Modifier.height(10.dp))
-        Txt("Display type: BIERIKA intended, license unverified, system substitute in use. Body: Inter intended, system substitute. Icons: Lucide-style vector glyphs drawn in app.", 13, T.text2)
+        Txt("GryShelf 0.8.1\nYour documents stay on this device. No account, no cloud, no ads.", 14, T.text2)
         Spacer(Modifier.height(24.dp))
         SectionLabel("Diagnostics")
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Txt("Background logs", 15, T.text, bold = true, modifier = Modifier.weight(1f))
-            WordAction(if (logOn) "On" else "Off", primary = logOn) {
+            ToggleChip("Background logs", logOn) {
                 logOn = !logOn; BgLog.setEnabled(ctx, logOn)
             }
         }
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Btn("Export logs") {
+            Btn("Export logs", Modifier.weight(1f)) {
                 val where = BgLog.exportToDownloads(ctx)
                 msg = if (where != null) "Saved to $where" else "Export failed"
             }
-            Btn("Clear logs") { BgLog.clear(ctx); msg = "Logs cleared" }
+            Btn("Clear logs", Modifier.weight(1f)) { BgLog.clear(ctx); msg = "Logs cleared" }
         }
         if (msg.isNotBlank()) { Spacer(Modifier.height(12.dp)); Txt(msg, 13, T.text2) }
     }
