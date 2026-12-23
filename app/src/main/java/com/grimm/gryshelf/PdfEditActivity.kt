@@ -79,7 +79,7 @@ class PdfEditActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
                 background = T.bg, surface = T.s1, onSurface = T.text,
-                primary = T.text, onPrimary = T.bg)) {
+                primary = T.accent, onPrimary = T.onAccent)) {
                 PdfEditScreen(file, title) { finish() }
             }
         }

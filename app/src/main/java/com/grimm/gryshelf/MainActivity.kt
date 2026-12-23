@@ -36,6 +36,8 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
@@ -106,15 +108,23 @@ sealed class Screen {
          maxLines = maxLines, overflow = TextOverflow.Ellipsis,
         style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size*1.4).sp, fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal))
 }
-// v0.7.4 de-box: every former boxed button is now an interactable word.
-// fill=true (primary / selected) renders white + underline via WordAction.
+// Brief #2: primary = 56dp Glacier fill, Basalt label, text about half the
+// button height. Secondary stays an interactable word.
 @Composable fun Btn(label: String, modifier: Modifier = Modifier, fill: Boolean = false, onClick: () -> Unit) {
-    WordAction(label, modifier, primary = fill, onClick = onClick)
+    if (!fill) { WordAction(label, modifier, onClick = onClick); return }
+    val (src, scale) = pressScale()
+    Box(modifier.heightIn(min = 56.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(16.dp)).background(T.accent)
+        .clickable(interactionSource = src, indication = null) { onClick() }
+        .semantics { role = Role.Button; contentDescription = label }
+        .padding(horizontal = 24.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+        Txt(label, 26, T.onAccent, bold = true, maxLines = 1)
+    }
 }
 // Underline field: letters over a hairline, no search-box container.
 @Composable fun Field(value: String, hint: String, modifier: Modifier = Modifier, minLines: Int = 1, onChange: (String) -> Unit) {
     Column(modifier) {
-        Box(Modifier.fillMaxWidth().heightIn(min = 46.dp)
+        Box(Modifier.fillMaxWidth().heightIn(min = 48.dp)
             .padding(horizontal = 2.dp, vertical = Tok.searchPadV)) {
             if (value.isEmpty()) Txt(hint, Tok.searchText, Dim)
             BasicTextField(value, onChange, Modifier.fillMaxWidth().heightIn(min = (minLines * 20).dp),
@@ -215,7 +225,7 @@ fun App(db: Db, viewUri: String?) {
     Box(Modifier.fillMaxSize().background(T.bg)) {
         when (val s = screen) {
             is Screen.Reader -> ReaderScreen(db, s.doc, onBack = { screen = Screen.Tabs; refresh++ })
-            is Screen.Editor -> EditorScreen(db, s.doc, onDone = { tab = 2; screen = Screen.Tabs; refresh++ })
+            is Screen.Editor -> EditorScreen(db, s.doc, onDone = { screen = Screen.Tabs; refresh++ })
             is Screen.Settings -> SettingsScreen(
                 onBack = { screen = Screen.Tabs },
                 onAddFolder = { folderLauncher.launch(null) },
@@ -230,39 +240,60 @@ fun App(db: Db, viewUri: String?) {
                 if (docs.isEmpty()) Txt("Nothing indexed yet.", 14, Dim)
                 LazyColumn { items(docs) { d -> DocRow(d) { openDoc(d) } } }
             }
-            is Screen.Tabs -> Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f).padding(horizontal = 20.dp, vertical = 16.dp)) {
-                    when (tab) {
-                        0 -> HomeTab(db, refresh, status, onRescan = { rescanAll() },
-                            onType = { screen = Screen.TypeList(it) }, onDoc = { openDoc(it) },
-                            onSettings = { screen = Screen.Settings })
-                        1 -> LibraryTab(db, refresh, status, onDoc = { openDoc(it) },
-                            onAdd = { bookLauncher.launch(arrayOf("*/*")) },
-                            onSelecting = { librarySelecting = it })
-                        else -> EditingTab(db, refresh, onEdit = { d ->
-                            db.touch(d.uri); screen = Screen.Editor(d) })
-                    }
-                }
-                if (!librarySelecting) Column(Modifier.fillMaxWidth()) {
-                    Hairline()
-                    Row(Modifier.fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)) {
-                    val tabs = listOf("Home" to GIcon.Home, "Library" to GIcon.Book, "Editing" to GIcon.Pencil)
-                    tabs.forEachIndexed { i, (label, icon) ->
-                        val sel = tab == i
-                        Column(Modifier.weight(1f)
-                            .clickable { tab = i }
-                            .semantics { role = Role.Tab; selected = sel }
-                            .padding(vertical = 7.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(icon, if (sel) T.text else T.text3, Tok.navIcon)
-                            Spacer(Modifier.height(3.dp))
-                            Txt(label, Tok.navLabel, if (sel) T.text else T.text3, bold = sel)
-                            Spacer(Modifier.height(2.dp))
-                            Box(Modifier.size(4.dp).clip(RoundedCornerShape(999.dp))
-                                .background(if (sel) T.text else Color.Transparent))
+            is Screen.Tabs -> {
+                // Brief #2 swipe tabs: Shelf/Recent/Groups/Search/Settings.
+                // Indicator tracks the finger via pager offset; tap equivalent
+                // always works (HCI-14). Selecting locks swipe (spec rule).
+                val pager = rememberPagerState(initialPage = tab) { 5 }
+                LaunchedEffect(pager.currentPage) { tab = pager.currentPage }
+                Column(Modifier.fillMaxSize()) {
+                    HorizontalPager(pager, Modifier.weight(1f),
+                        userScrollEnabled = !librarySelecting) { page ->
+                        Box(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
+                            when (page) {
+                                0 -> HomeTab(db, refresh, status, onRescan = { rescanAll() },
+                                    onType = { screen = Screen.TypeList(it) }, onDoc = { openDoc(it) },
+                                    onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
+                                1 -> RecentTab(db, refresh, onDoc = { openDoc(it) },
+                                    onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
+                                2 -> LibraryTab(db, refresh, status, initialTab = "Groups",
+                                    onDoc = { openDoc(it) },
+                                    onAdd = { bookLauncher.launch(arrayOf("*/*")) },
+                                    onSelecting = { librarySelecting = it })
+                                3 -> SearchTab(db, refresh, onDoc = { openDoc(it) },
+                                    onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
+                                else -> SettingsScreen(embedded = true,
+                                    onBack = { scope.launch { pager.animateScrollToPage(0) } },
+                                    onAddFolder = { folderLauncher.launch(null) },
+                                    onRescan = { rescanAll() })
+                            }
                         }
                     }
+                    if (!librarySelecting) Column(Modifier.fillMaxWidth().background(T.s1)) {
+                        Hairline()
+                        BoxWithConstraints(Modifier.fillMaxWidth()) {
+                            val tabW = (maxWidth - 8.dp - 32.dp) / 5
+                            val pos = pager.currentPage + pager.currentPageOffsetFraction
+                            Box(Modifier.offset(x = 4.dp + (tabW + 8.dp) * pos + tabW * 0.22f)
+                                .width(tabW * 0.56f).height(3.dp)
+                                .clip(RoundedCornerShape(999.dp)).background(T.accent))
+                        }
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val tabs = listOf("Shelf" to GIcon.Home, "Recent" to GIcon.Clock,
+                                "Groups" to GIcon.Grid, "Search" to GIcon.Search, "Settings" to GIcon.Gear)
+                            tabs.forEachIndexed { i, (label, icon) ->
+                                val sel = pager.currentPage == i
+                                Column(Modifier.weight(1f).heightIn(min = 56.dp)
+                                    .clickable { scope.launch { pager.animateScrollToPage(i) } }
+                                    .semantics { role = Role.Tab; selected = sel; contentDescription = label }
+                                    .padding(vertical = 6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(icon, if (sel) T.text else T.text3, 24)
+                                    Spacer(Modifier.height(4.dp))
+                                    Txt(label, 11, if (sel) T.text else T.text3, bold = sel, maxLines = 1)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -327,7 +358,7 @@ fun fmtSize(n: Long): String = when {
 
 @Composable
 fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
-            onType: (String) -> Unit, onDoc: (Doc) -> Unit, onSettings: () -> Unit = {}) {
+            onType: (String) -> Unit, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit = {}) {
     val recent = remember(refresh) { db.recent() }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
@@ -335,15 +366,31 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                 Icon(GIcon.Book, T.text, 26)
                 Spacer(Modifier.width(10.dp))
                 Column {
-                    SerifTxt("GryShelf", Tok.brandTitle, T.text)
-                    Txt("YOUR SHELF", Tok.brandSub, T.text3, bold = true)
+                    SerifTxt("GryShelf", 28, T.text)
+                    Txt("Shelf", 14, T.text2, bold = true)
                 }
                 Spacer(Modifier.weight(1f))
                 IconBtn(GIcon.Refresh, "Rescan") { onRescan() }
-                IconBtn(GIcon.Gear, "Settings") { onSettings() }
             }
             if (status.isNotBlank()) Txt(status, 11, T.text3)
-            Spacer(Modifier.height(14.dp))
+            // Resume first: top task, 1 tap (HCI-39). Accent spots on this
+            // screen: Shelf word, Continue button, progress bar.
+            recent.firstOrNull()?.let { last ->
+                Spacer(Modifier.height(16.dp))
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(T.s2)
+                    .padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TypeBadge(last.type, compact = true, w = 46.dp, h = 60.dp)
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        SerifTxt(last.displayTitle, 16, T.text, maxLines = 1)
+                        Spacer(Modifier.height(4.dp))
+                        Txt(progressLabel(last), 12, T.text3, maxLines = 1)
+                        Spacer(Modifier.height(8.dp))
+                        Btn("Continue", fill = true) { onDoc(last) }
+                    }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
             // doc-type grid on top (Director swap), colored file icons
             DOC_TYPES.chunked(4).forEach { row ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Tok.tileGap)) {
@@ -364,11 +411,18 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                 Spacer(Modifier.height(Tok.tileGap))
             }
             Spacer(Modifier.height(12.dp))
-            SectionLabel("History")
+            SectionLabel("Recent")
             Spacer(Modifier.height(12.dp))
             if (recent.isEmpty()) Txt("Nothing read yet.", 14, T.text2)
         }
-        items(recent) { d -> DocRow(d) { onDoc(d) } }
+        items(recent) { d ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { DocRow(d) { onDoc(d) } }
+                Spacer(Modifier.width(8.dp))
+                if (d.type in listOf("DOCX", "XLSX", "PDF"))
+                    IconBtn(GIcon.Pencil, "Edit ${d.displayTitle}") { onEdit(d) }
+            }
+        }
     }
 }
 
@@ -412,7 +466,7 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
         val bmp = remember(thumbPath) { decodeSampled(thumbPath, 300) }
         Box(Modifier.fillMaxWidth().aspectRatio(0.73f).clip(RoundedCornerShape(6.dp))
             .background(T.s2)
-            .then(if (selected) Modifier.border(2.dp, T.text, RoundedCornerShape(6.dp)) else Modifier)) {
+            .then(if (selected) Modifier.border(2.dp, T.accent, RoundedCornerShape(6.dp)) else Modifier)) {
             // thumbnail ALWAYS when one exists, incl. inside groups
             if (bmp != null) Image(bmp.asImageBitmap(), b.displayTitle,
                 Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -430,10 +484,10 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
             if (pct in 1..99) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth()) { ProgressBar(pct) }
             if (selecting) Box(Modifier.align(Alignment.TopStart).padding(8.dp).size(28.dp)
                 .clip(RoundedCornerShape(999.dp))
-                .background(if (selected) T.text else Color(0xB3000000))
-                .border(1.dp, T.text, RoundedCornerShape(999.dp)),
+                .background(if (selected) T.accent else Color(0xB3121212))
+                .border(1.dp, T.accent, RoundedCornerShape(999.dp)),
                 contentAlignment = Alignment.Center) {
-                if (selected) Icon(GIcon.Check, T.bg, 16)
+                if (selected) Icon(GIcon.Check, T.onAccent, 16)
             } else if (onMenu != null) Box(Modifier.align(Alignment.TopEnd)) {
                 MenuBtn("Book options") { onMenu() }
             }
@@ -486,12 +540,12 @@ fun listChildren(ctx: Context, treeUri: Uri, parentDocId: String): List<FileEntr
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, onAdd: () -> Unit, onSelecting: (Boolean) -> Unit = {}) {
+fun LibraryTab(db: Db, refresh: Int, status: String = "", initialTab: String = "All", onDoc: (Doc) -> Unit, onAdd: () -> Unit, onSelecting: (Boolean) -> Unit = {}) {
     val ctx = LocalContext.current
     var localRefresh by remember { mutableStateOf(0) }
     val books = remember(refresh, localRefresh) { db.library() }
     val groups = remember(refresh, localRefresh) { db.groups() }
-    var tab by remember { mutableStateOf("All") } // All | Groups (no Ungrouped: All covers it)
+    var tab by remember { mutableStateOf(initialTab) } // All | Groups (no Ungrouped: All covers it)
     var openGroup by remember { mutableStateOf<Group?>(null) }
     var menuDoc by remember { mutableStateOf<Doc?>(null) }
     var menuGroup by remember { mutableStateOf<Group?>(null) }
@@ -526,7 +580,7 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
                     SerifTxt(g.label, Tok.screenTitle, T.text, maxLines = 1)
                     Txt("${gdocs.size} book${if (gdocs.size == 1) "" else "s"}", 12, T.text2)
                 }
-                IconBtn(GIcon.Plus, "Add books") { onAdd() }
+                WordAction("Add books", primary = true) { onAdd() }
             }
             Spacer(Modifier.height(14.dp))
             if (gdocs.isEmpty()) EmptyState("No books in this group yet", "")
@@ -541,10 +595,11 @@ fun LibraryTab(db: Db, refresh: Int, status: String = "", onDoc: (Doc) -> Unit, 
         }
     } else Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            SerifTxt("Library", Tok.screenTitle, T.text)
+            SerifTxt(if (tab == "Groups") "Groups" else "Library", Tok.screenTitle, T.text)
             Spacer(Modifier.weight(1f))
-            if (tab == "Groups") IconBtn(GIcon.Plus, "New group") { creatingGroup = true }
-            IconBtn(GIcon.Plus, "Add books") { onAdd() }
+            if (tab == "Groups") WordAction("New group") { creatingGroup = true }
+            Spacer(Modifier.width(8.dp))
+            WordAction("Add books", primary = true) { onAdd() }
         }
         if (status.isNotBlank()) Txt(status, 12, T.text2)
         Spacer(Modifier.height(14.dp))
@@ -808,6 +863,51 @@ fun enrichEpub(ctx: Context, db: Db, uri: String) {
     } catch (t: Throwable) { ErrLog.add("enrich-epub", t) }
 }
 
+@Composable
+fun RecentTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit) {
+    val recent = remember(refresh) { db.recent(50) }
+    Column(Modifier.fillMaxSize()) {
+        SerifTxt("Recent", Tok.screenTitle, T.text)
+        Spacer(Modifier.height(16.dp))
+        if (recent.isEmpty()) EmptyState("Nothing opened yet", "Open a file from the Shelf and it lands here.")
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(recent) { d ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { DocRow(d) { onDoc(d) } }
+                    Spacer(Modifier.width(8.dp))
+                    if (d.type in listOf("DOCX", "XLSX", "PDF"))
+                        IconBtn(GIcon.Pencil, "Edit ${d.displayTitle}") { onEdit(d) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val results = remember(refresh, query) { db.search(query.trim()) }
+    Column(Modifier.fillMaxSize()) {
+        SerifTxt("Search", Tok.screenTitle, T.text)
+        Spacer(Modifier.height(16.dp))
+        Txt("File name", 13, T.text2, bold = true)
+        Spacer(Modifier.height(4.dp))
+        Field(query, "Search your shelf", Modifier.fillMaxWidth()) { query = it }
+        Spacer(Modifier.height(16.dp))
+        if (results.isEmpty()) EmptyState("No matches", "Try a shorter name.", "Clear search") { query = "" }
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(results) { d ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { DocRow(d) { onDoc(d) } }
+                    Spacer(Modifier.width(8.dp))
+                    if (d.type in listOf("DOCX", "XLSX", "PDF"))
+                        IconBtn(GIcon.Pencil, "Edit ${d.displayTitle}") { onEdit(d) }
+                }
+            }
+        }
+    }
+}
+
 // ---------- Editing tab: type lists only, search within tab, no preload ----------
 @Composable
 fun EditingTab(db: Db, refresh: Int, onEdit: (Doc) -> Unit) {
@@ -931,16 +1031,17 @@ fun EditorScreen(db: Db, doc: Doc, onDone: () -> Unit) {
 
 // ---------- Settings: appearance, storage, quiet diagnostics ----------
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> Unit) {
+fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> Unit, embedded: Boolean = false) {
     val ctx = LocalContext.current
     var logOn by remember { mutableStateOf(BgLog.enabled(ctx)) }
     var msg by remember { mutableStateOf("") }
     val allFiles = android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()
-    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)
+    Column(Modifier.fillMaxSize()
+        .then(if (embedded) Modifier else Modifier.padding(horizontal = 20.dp, vertical = 16.dp))
         .verticalScroll(rememberScrollState())) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconBtn(GIcon.Back, "Back") { onBack() }
-            Spacer(Modifier.width(8.dp)); SerifTxt("Settings", Tok.screenTitle, T.text)
+            if (!embedded) { IconBtn(GIcon.Back, "Back") { onBack() }; Spacer(Modifier.width(8.dp)) }
+            SerifTxt("Settings", Tok.screenTitle, T.text)
         }
         Spacer(Modifier.height(22.dp))
         SectionLabel("Appearance")
@@ -948,7 +1049,7 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         Row(Modifier.fillMaxWidth().padding(vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Txt("AniTail Black", 15, T.text, bold = true)
+                Txt("Basalt, Bone and Glacier", 15, T.text, bold = true)
             }
             Icon(GIcon.Check, T.text, 20)
         }
@@ -973,12 +1074,16 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
             Btn("Rescan storage") { onRescan(); msg = "Scanning..." }
         }
         Spacer(Modifier.height(22.dp))
+        SectionLabel("About")
+        Spacer(Modifier.height(10.dp))
+        Txt("Display type: BIERIKA intended, license unverified, system substitute in use. Body: Inter intended, system substitute. Icons: Lucide-style vector glyphs drawn in app.", 13, T.text2)
+        Spacer(Modifier.height(24.dp))
         SectionLabel("Diagnostics")
         Spacer(Modifier.height(10.dp))
         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Txt("Background logs", 15, T.text, bold = true, modifier = Modifier.weight(1f))
-            Btn(if (logOn) "On" else "Off", fill = logOn) {
+            WordAction(if (logOn) "On" else "Off", primary = logOn) {
                 logOn = !logOn; BgLog.setEnabled(ctx, logOn)
             }
         }

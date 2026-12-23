@@ -28,22 +28,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// AniTail Black is the only palette (Director 2026-12-19): pure black,
-// neutral greys, white text/accent; small-caps section labels. The old
-// slate/amber/paper palette is retired everywhere, viewer.html included.
+// Brief #2 palette (Grimm picks 2026-12-23): Black Basalt base, Bone text,
+// Glacier Blue accent in exactly 3 spots per screen. See DESIGN.md.
 object T {
-    // AniTail Black (Director 2026-12-19): pure black, neutral grey surfaces,
-    // white text; covers/thumbnails and colored file icons carry the color.
-    // v0.7.5: dead tokens pruned (s3/slate/onAccent/accentDim/rChip/rCard/
-    // rHero had zero references after the v0.7.4 de-box).
-    val bg = Color(0xFF000000); val s1 = Color(0xFF0A0A0B); val s2 = Color(0xFF161618)
-    // mockup AniTail exact: --muted #A3A3A8, --faint #737378
-    // (gryshelf-redesign-mockup.html theme vars)
-    val s4 = Color(0xFF2A2A2E)
-    val outline = Color(0xFF26262A); val outlineStrong = Color(0xFF3A3A40)
-    val text = Color(0xFFFFFFFF); val text2 = Color(0xFFA3A3A8); val text3 = Color(0xFF737378)
-    val icon = Color(0xFFB9B9C0)
-    val accent = Color(0xFFFFFFFF); val danger = Color(0xFFF87171)
+    // Dark elevation front-lighter: bg darkest, sheet lightest.
+    val bg = Color(0xFF121212); val s1 = Color(0xFF1A1A1A); val s2 = Color(0xFF242424)
+    val s4 = Color(0xFF2E2E2E)
+    val outline = Color(0xFF2E2E2E); val outlineStrong = Color(0xFF3A3A3A)
+    // Bone text, tinted muted (never pure grey); Glacier accent; Ember danger.
+    val text = Color(0xFFF7F3E8); val text2 = Color(0xFFC9C2B4); val text3 = Color(0xFF9A9484)
+    val icon = Color(0xFFC9C2B4)
+    val accent = Color(0xFFB8E2F2); val onAccent = Color(0xFF1A1A1A); val danger = Color(0xFFE4632A)
 }
 // Mockup tokens extracted 2026-12-19 from gryshelf-redesign-mockup.html CSS
 // (AniTail Black overrides applied). 1 CSS px = 1 dp/sp. Every screen reads
@@ -105,7 +100,7 @@ val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
             Txt(label, 13, if (selected) T.text else T.text2, bold = selected)
             Spacer(Modifier.height(4.dp))
             Box(Modifier.fillMaxWidth().height(2.dp)
-                .background(if (selected) T.text else Color.Transparent))
+                .background(if (selected) T.accent else Color.Transparent))
         }
     }
 }
@@ -133,7 +128,7 @@ val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
     val color = when {
         !enabled -> T.text3
         danger -> T.danger
-        primary -> T.text
+        primary -> T.accent
         else -> T.text2
     }
     Box(modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
@@ -144,7 +139,7 @@ val Ink get() = T.bg; val Paper get() = T.text; val Dim get() = T.text3
             Txt(label, 14, color, bold = primary || danger, maxLines = 1)
             Spacer(Modifier.height(3.dp))
             Box(Modifier.fillMaxWidth().height(2.dp)
-                .background(if (primary && enabled) T.text else Color.Transparent))
+                .background(if (primary && enabled) T.accent else Color.Transparent))
         }
     }
 }
@@ -199,11 +194,12 @@ fun typeIcon(type: String): GIcon = when (type) {
 @Composable fun IconBtn(kind: GIcon, desc: String, tint: Color = T.text2, onClick: () -> Unit) {
     val (src, scale) = pressScale()
     Box(Modifier.size(48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clip(RoundedCornerShape(12.dp)).background(T.s2)
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Button; contentDescription = desc },
         contentAlignment = Alignment.Center) {
-        // plain glyph, no boxed container (v0.7.4 de-box)
-        Icon(kind, tint, 22)
+        // Lucide-style glyph on dark raised surface (Brief #2 icon button)
+        Icon(kind, tint, 24)
     }
 }
 
@@ -232,7 +228,7 @@ fun typeIcon(type: String): GIcon = when (type) {
     }
 }
 
-enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus, More, Gear, Pencil, Edit }
+enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus, More, Gear, Pencil, Edit, Clock, Grid }
 @Composable fun Icon(kind: GIcon, color: Color, size: Int = 24) {
     Canvas(Modifier.size(size.dp)) {
         val w = this.size.width; val h = this.size.height
@@ -292,6 +288,8 @@ enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chev
                 }
                 drawPath(cog, color)
             }
+            GIcon.Clock -> { drawCircle(color, w*0.36f, p(12f,12f), style=stroke); line(12f to 7f, 12f to 12f, 15.5f to 14f) }
+            GIcon.Grid -> { line(4f to 4f, 10.5f to 4f, 10.5f to 10.5f, 4f to 10.5f, close=true); line(13.5f to 4f, 20f to 4f, 20f to 10.5f, 13.5f to 10.5f, close=true); line(4f to 13.5f, 10.5f to 13.5f, 10.5f to 20f, 4f to 20f, close=true); line(13.5f to 13.5f, 20f to 13.5f, 20f to 20f, 13.5f to 20f, close=true) }
             GIcon.Pencil, GIcon.Edit -> { line(16.5f to 4.5f,19.5f to 7.5f,8f to 19f,4f to 20f,5f to 16f, close=true); line(14.5f to 6.5f,17.5f to 9.5f) }
         }
     }

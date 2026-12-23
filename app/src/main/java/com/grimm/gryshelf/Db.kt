@@ -78,6 +78,12 @@ class Db(ctx: Context) : SQLiteOpenHelper(ctx, "gryshelf.db", null, 3) {
     fun get(uri: String): Doc? = query("uri=?", arrayOf(uri), null).firstOrNull()
     fun byType(type: String): List<Doc> = query("type=?", arrayOf(type), "name COLLATE NOCASE ASC")
     fun recent(limit: Int = 30): List<Doc> = query("lastOpened>0", null, "lastOpened DESC LIMIT $limit")
+    fun search(q: String): List<Doc> {
+        if (q.isBlank()) return recent(50)
+        val esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return query("name LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'",
+            arrayOf("%$esc%", "%$esc%"), "lastOpened DESC, name COLLATE NOCASE ASC LIMIT 100")
+    }
     fun library(): List<Doc> = query("(type='EPUB' AND inLibrary>=0) OR inLibrary=1", null, "lastOpened DESC, name COLLATE NOCASE ASC")
     fun libraryFlag(uri: String): Int =
         readableDatabase.rawQuery("SELECT inLibrary FROM docs WHERE uri=?", arrayOf(uri)).use {

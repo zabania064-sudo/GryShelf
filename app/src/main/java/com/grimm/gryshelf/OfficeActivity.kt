@@ -72,7 +72,7 @@ class OfficeActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
                 background = T.bg, surface = T.s1, onSurface = T.text,
-                primary = T.text, onPrimary = T.bg)) {
+                primary = T.accent, onPrimary = T.onAccent)) {
                 var msg by remember { mutableStateOf("") }
                 var confirmClose by remember { mutableStateOf(false) }
                 var chromeVisible by remember { mutableStateOf(true) }
@@ -283,7 +283,7 @@ class OfficeActivity : ComponentActivity() {
                     style = TextStyle(color = if (active) T.text else T.text2, fontSize = 14.sp).merge(style))
                 Spacer(Modifier.height(3.dp))
                 Box(Modifier.fillMaxWidth().height(2.dp)
-                    .background(if (active) T.text else Color.Transparent))
+                    .background(if (active) T.accent else Color.Transparent))
             }
         }
     }
