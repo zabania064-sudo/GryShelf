@@ -218,11 +218,11 @@ fun PdfReader(db: Db, doc: Doc, file: File, onPosition: (String) -> Unit = {}) {
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Btn("Prev") { if (page > 0) page-- }
+            IconAction(GIcon.Back, "Prev", caption = false, enabled = page > 0) { if (page > 0) page-- }
             Txt("Page ${page + 1} / $count", 13, Dim)
-            Btn("Next") { if (page < count - 1) page++ }
-            Btn("Zoom -") { zoom = (zoom - 0.25f).coerceAtLeast(0.5f) }
-            Btn("Zoom +") { zoom = (zoom + 0.25f).coerceAtMost(2f) }
+            IconAction(GIcon.Chevron, "Next", caption = false, enabled = page < count - 1) { if (page < count - 1) page++ }
+            IconAction(GIcon.ZoomOut, "Zoom out", caption = false, enabled = zoom > 0.5f) { zoom = (zoom - 0.25f).coerceAtLeast(0.5f) }
+            IconAction(GIcon.ZoomIn, "Zoom in", caption = false, enabled = zoom < 2f) { zoom = (zoom + 0.25f).coerceAtMost(2f) }
         }
         Spacer(Modifier.height(8.dp))
         if (error.isNotBlank()) Txt(error, 14, Dim)
@@ -287,14 +287,14 @@ fun EpubReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn("Prev") { if (chapter > 0) chapter-- }
+            IconAction(GIcon.Back, "Prev", caption = false, enabled = chapter > 0) { if (chapter > 0) chapter-- }
             Txt("${chapter + 1} / ${spine.size}", 13, Dim)
-            Btn("Next") { if (chapter < spine.size - 1) chapter++ }
-            Btn("Chapters") { showToc = !showToc }
+            IconAction(GIcon.Chevron, "Next", caption = false, enabled = chapter < spine.size - 1) { if (chapter < spine.size - 1) chapter++ }
+            IconAction(GIcon.List, "Chapters", selected = showToc, selectable = true) { showToc = !showToc }
             Spacer(Modifier.weight(1f))
-            Btn("A-") { fontSize = (fontSize - 1).coerceAtLeast(13) }
-            Btn("A+") { fontSize = (fontSize + 1).coerceAtMost(28) }
-            Btn(when (theme) { 0 -> "Dark"; 1 -> "Light"; else -> "Sepia" }) { theme = (theme + 1) % 3 }
+            IconAction(GIcon.Minus, "A-", enabled = fontSize > 13) { fontSize = (fontSize - 1).coerceAtLeast(13) }
+            IconAction(GIcon.Plus, "A+", enabled = fontSize < 28) { fontSize = (fontSize + 1).coerceAtMost(28) }
+            IconAction(GIcon.Sun, when (theme) { 0 -> "Dark"; 1 -> "Light"; else -> "Sepia" }) { theme = (theme + 1) % 3 }
         }
         Spacer(Modifier.height(12.dp)); ProgressBar(if (spine.isEmpty()) 0 else (chapter + 1) * 100 / spine.size); Spacer(Modifier.height(12.dp))
         if (error.isNotBlank()) { Txt(error, 14, Dim); Spacer(Modifier.height(8.dp)) }
@@ -434,7 +434,7 @@ fun XlsxReader(file: File) {
     if (error.isNotBlank()) { Txt(error, 14, Dim); return }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            sheets.forEachIndexed { i, s -> Btn(s.optString("name"), fill = i == sheetIdx) { sheetIdx = i } }
+            sheets.forEachIndexed { i, s -> IconAction(GIcon.Sheet, s.optString("name"), selected = i == sheetIdx, selectable = true) { sheetIdx = i } }
         }
         Spacer(Modifier.height(8.dp))
         val rows = sheets.getOrNull(sheetIdx)?.optJSONArray("rows")
@@ -480,9 +480,9 @@ fun PptxReader(file: File) {
     if (error.isNotBlank()) { Txt(error, 14, Dim); return }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn("Prev") { if (idx > 0) idx-- }
+            IconAction(GIcon.Back, "Prev", caption = false, enabled = idx > 0) { if (idx > 0) idx-- }
             Txt("Slide ${idx + 1} / ${slides.size}", 13, Dim)
-            Btn("Next") { if (idx < slides.size - 1) idx++ }
+            IconAction(GIcon.Chevron, "Next", caption = false, enabled = idx < slides.size - 1) { if (idx < slides.size - 1) idx++ }
         }
         Spacer(Modifier.height(10.dp))
         val slide = slides.getOrNull(idx)
@@ -535,9 +535,9 @@ fun TextReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
     }
     Column(Modifier.fillMaxSize()) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!editing) { if (editable) Btn("Edit", fill = true) { editing = true } else Txt("Read-only (large or unreadable file)", 12, Dim) }
+            if (!editing) { if (editable) IconAction(GIcon.Pencil, "Edit", tint = T.accent) { editing = true } else Txt("Read-only (large or unreadable file)", 12, Dim) }
             else {
-                Btn("Save", fill = true) {
+                IconAction(GIcon.Save, "Save", tint = T.accent) {
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
                             try {
@@ -554,7 +554,7 @@ fun TextReader(db: Db, doc: Doc, file: File, onScrollHide: () -> Unit = {}, onPo
                         if (ok) { original = text; editing = false; msg = "Saved."; Toast.makeText(ctx, "Saved", Toast.LENGTH_SHORT).show() }
                     }
                 }
-                Btn("Cancel") { text = original; editing = false }
+                IconAction(GIcon.Close, "Cancel") { text = original; editing = false }
             }
             if (msg.isNotBlank()) Txt(msg, 12, Dim)
         }
@@ -648,8 +648,8 @@ fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null,
             Txt("Could not open this document.", 15, Paper, bold = true)
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Btn("Retry", fill = true) { launchOffice() }
-                Btn("Back") { onDone() }
+                IconAction(GIcon.Refresh, "Retry", tint = T.accent) { launchOffice() }
+                IconAction(GIcon.Back, "Back") { onDone() }
             }
         } else Txt("Opening...", 14, Dim)
     }

@@ -195,12 +195,47 @@ fun typeIcon(type: String): GIcon = when (type) {
 @Composable fun IconBtn(kind: GIcon, desc: String, tint: Color = T.text2, onClick: () -> Unit) {
     val (src, scale) = pressScale()
     Box(Modifier.size(48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
-        .clip(RoundedCornerShape(12.dp)).background(T.s2)
         .clickable(interactionSource = src, indication = null) { onClick() }
         .semantics { role = Role.Button; contentDescription = desc },
         contentAlignment = Alignment.Center) {
-        // Lucide-style glyph on dark raised surface (Brief #2 icon button)
+        // v0.8.2: bare glyph, no box/pill; 48dp hit stays invisible.
         Icon(kind, tint, 24)
+    }
+}
+
+
+// v0.8.2 editor actions (Grimm: "make it as icon", no boxes): bare Lucide-style
+// glyph + tiny caption, selected = Glacier glyph + dot, 48dp invisible hit.
+@Composable fun IconAction(kind: GIcon, label: String, selected: Boolean = false,
+                          tint: Color? = null, caption: Boolean = true, selectable: Boolean = false,
+                          enabled: Boolean = true, onClick: () -> Unit) {
+    val (src, scale) = pressScale()
+    val fg = when { !enabled -> T.text3; tint != null -> tint
+        selected -> T.accent; else -> T.text2 }
+    Column(Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp)
+        .graphicsLayer(scaleX = scale, scaleY = scale)
+        .clickable(interactionSource = src, indication = null, enabled = enabled) { onClick() }
+        .semantics(mergeDescendants = true) { role = Role.Button; contentDescription = label; if (selectable) this.selected = selected }
+        .padding(horizontal = 4.dp, vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center) {
+        Icon(kind, fg, 22)
+        if (caption) Txt(label, 10, fg, bold = selected, maxLines = 1)
+        Box(Modifier.size(4.dp).clip(RoundedCornerShape(999.dp))
+            .background(if (selected) T.accent else Color.Transparent))
+    }
+}
+// Dialogue action: icon + small text, right-aligned row, no pill.
+@Composable fun DialogIconAction(kind: GIcon, label: String, tint: Color = T.text,
+                                bold: Boolean = false, onClick: () -> Unit) {
+    val (src, scale) = pressScale()
+    Row(Modifier.heightIn(min = 48.dp).graphicsLayer(scaleX = scale, scaleY = scale)
+        .clickable(interactionSource = src, indication = null) { onClick() }
+        .semantics(mergeDescendants = true) { role = Role.Button; contentDescription = label }
+        .padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Icon(kind, tint, 20); Spacer(Modifier.width(5.dp))
+        Txt(label, 14, tint, bold = bold, maxLines = 1)
     }
 }
 
@@ -231,7 +266,7 @@ fun typeIcon(type: String): GIcon = when (type) {
     }
 }
 
-enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus, More, Gear, Pencil, Edit, Clock, Grid }
+enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chevron, Refresh, Doc, Sheet, Slide, Text, List, Sun, Rotate, Share, Close, Minus, More, Gear, Pencil, Edit, Clock, Grid, Save, Trash, Note, Ink, Highlight, Sign, Form, Keyboard, Undo, Redo, AlignLeft, AlignCenter, AlignRight, Bullet, Numbered, Copy, Cut, Paste, Backspace, Enter, ZoomIn, ZoomOut, Square }
 @Composable fun Icon(kind: GIcon, color: Color, size: Int = 24) {
     Canvas(Modifier.size(size.dp)) {
         val w = this.size.width; val h = this.size.height
@@ -293,6 +328,30 @@ enum class GIcon { Home, Folder, Book, Plus, Search, Back, Check, Bookmark, Chev
             }
             GIcon.Clock -> { drawCircle(color, w*0.36f, p(12f,12f), style=stroke); line(12f to 7f, 12f to 12f, 15.5f to 14f) }
             GIcon.Grid -> { line(4f to 4f, 10.5f to 4f, 10.5f to 10.5f, 4f to 10.5f, close=true); line(13.5f to 4f, 20f to 4f, 20f to 10.5f, 13.5f to 10.5f, close=true); line(4f to 13.5f, 10.5f to 13.5f, 10.5f to 20f, 4f to 20f, close=true); line(13.5f to 13.5f, 20f to 13.5f, 20f to 20f, 13.5f to 20f, close=true) }
+
+            GIcon.Save -> { line(5f to 3f, 16f to 3f, 19f to 6f, 19f to 21f, 5f to 21f, close=true); line(8f to 3f, 8f to 9f, 15f to 9f, 15f to 3f); line(8f to 21f, 8f to 14f, 16f to 14f, 16f to 21f) }
+            GIcon.Trash -> { line(4f to 6f, 20f to 6f); line(9f to 6f, 9f to 4f, 15f to 4f, 15f to 6f); line(6f to 6f, 7f to 20f, 17f to 20f, 18f to 6f); line(10f to 10f, 10f to 16f); line(14f to 10f, 14f to 16f) }
+            GIcon.Note -> { line(6f to 3f, 15f to 3f, 19f to 7f, 19f to 21f, 6f to 21f, close=true); line(15f to 3f, 15f to 7f, 19f to 7f); line(9.5f to 12f, 15.5f to 12f); line(9.5f to 16f, 13.5f to 16f) }
+            GIcon.Ink -> { line(17f to 3f, 21f to 7f, 10f to 18f, 5f to 19f, 6f to 14f, close=true); line(14.5f to 5.5f, 18.5f to 9.5f); line(4f to 21f, 12f to 21f) }
+            GIcon.Highlight -> { line(14f to 4f, 20f to 10f, 11f to 19f, 6f to 19f, 6f to 14f, close=true); line(12f to 6f, 18f to 12f); line(4f to 21f, 20f to 21f) }
+            GIcon.Sign -> { line(3f to 17f, 7f to 9f, 10f to 15f, 13f to 7f, 15f to 14f, 18f to 10f, 21f to 13f); line(3f to 20.5f, 21f to 20.5f) }
+            GIcon.Form -> { line(6f to 4f, 18f to 4f, 18f to 21f, 6f to 21f, close=true); line(9f to 3f, 15f to 3f, 15f to 6f, 9f to 6f, close=true); line(9f to 11f, 10.2f to 12.2f, 12.5f to 9.8f); line(14f to 11f, 16f to 11f); line(9f to 16f, 16f to 16f) }
+            GIcon.Keyboard -> { line(2.5f to 6f, 21.5f to 6f, 21.5f to 18f, 2.5f to 18f, close=true); line(6f to 10f, 6.1f to 10f); line(10f to 10f, 10.1f to 10f); line(14f to 10f, 14.1f to 10f); line(18f to 10f, 18.1f to 10f); line(7f to 14.5f, 17f to 14.5f) }
+            GIcon.Undo -> { line(8f to 5f, 4f to 9f, 8f to 13f); line(4f to 9f, 14f to 9f); drawArc(color, -90f, 180f, false, p(8f,9f), androidx.compose.ui.geometry.Size(w*12f/24f,h*12f/24f), style=stroke) }
+            GIcon.Redo -> { line(16f to 5f, 20f to 9f, 16f to 13f); line(20f to 9f, 10f to 9f); drawArc(color, -90f, -180f, false, p(4f,9f), androidx.compose.ui.geometry.Size(w*12f/24f,h*12f/24f), style=stroke) }
+            GIcon.AlignLeft -> { line(4f to 6f, 20f to 6f); line(4f to 10f, 14f to 10f); line(4f to 14f, 20f to 14f); line(4f to 18f, 14f to 18f) }
+            GIcon.AlignCenter -> { line(4f to 6f, 20f to 6f); line(7f to 10f, 17f to 10f); line(4f to 14f, 20f to 14f); line(7f to 18f, 17f to 18f) }
+            GIcon.AlignRight -> { line(4f to 6f, 20f to 6f); line(10f to 10f, 20f to 10f); line(4f to 14f, 20f to 14f); line(10f to 18f, 20f to 18f) }
+            GIcon.Bullet -> { line(9f to 6f, 20f to 6f); line(9f to 12f, 20f to 12f); line(9f to 18f, 20f to 18f); drawCircle(color, w*0.045f, p(4.5f,6f)); drawCircle(color, w*0.045f, p(4.5f,12f)); drawCircle(color, w*0.045f, p(4.5f,18f)) }
+            GIcon.Numbered -> { line(10f to 6f, 20f to 6f); line(10f to 12f, 20f to 12f); line(10f to 18f, 20f to 18f); line(4f to 4.5f, 6f to 4.5f, 6f to 7.5f); line(4f to 10.5f, 6f to 10.5f, 4f to 13.5f, 6f to 13.5f); line(4.5f to 16.5f, 6f to 16.5f, 4.5f to 19.5f, 6f to 19.5f) }
+            GIcon.Copy -> { line(9f to 9f, 20f to 9f, 20f to 20f, 9f to 20f, close=true); line(5f to 15f, 5f to 4f, 16f to 4f, 16f to 6f) }
+            GIcon.Cut -> { drawCircle(color, w*0.13f, p(6f,6f), style=stroke); drawCircle(color, w*0.13f, p(6f,18f), style=stroke); line(8.5f to 7.5f, 20f to 19f); line(8.5f to 16.5f, 20f to 5f) }
+            GIcon.Paste -> { line(6f to 5f, 18f to 5f, 18f to 21f, 6f to 21f, close=true); line(9f to 3f, 15f to 3f, 15f to 7f, 9f to 7f, close=true); line(9.5f to 12f, 14.5f to 12f); line(9.5f to 16f, 14.5f to 16f) }
+            GIcon.Backspace -> { line(9f to 5f, 20f to 5f, 20f to 19f, 9f to 19f, 3f to 12f, close=true); line(12f to 9.5f, 17f to 14.5f); line(17f to 9.5f, 12f to 14.5f) }
+            GIcon.Enter -> { line(20f to 5f, 20f to 13f, 6f to 13f); line(10f to 8f, 5f to 13f, 10f to 18f) }
+            GIcon.ZoomIn -> { drawCircle(color, w*0.30f, p(11f,11f), style=stroke); line(16f to 16f, 21f to 21f); line(11f to 8f, 11f to 14f); line(8f to 11f, 14f to 11f) }
+            GIcon.ZoomOut -> { drawCircle(color, w*0.30f, p(11f,11f), style=stroke); line(16f to 16f, 21f to 21f); line(8f to 11f, 14f to 11f) }
+            GIcon.Square -> line(5f to 5f, 19f to 5f, 19f to 19f, 5f to 19f, close=true)
             GIcon.Pencil, GIcon.Edit -> { line(16.5f to 4.5f,19.5f to 7.5f,8f to 19f,4f to 20f,5f to 16f, close=true); line(14.5f to 6.5f,17.5f to 9.5f) }
         }
     }

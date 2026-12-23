@@ -238,21 +238,25 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Txt(title + if (dirty) " •" else "", Tok.editorTitle, Paper, bold = true, maxLines = 1)
                 }
-                Btn(if (saving) "Saving..." else "Save", fill = dirty) { if (!saving) save(false) }
+                IconAction(GIcon.Save, if (saving) "Saving" else "Save", tint = if (dirty) T.accent else T.text2) { if (!saving) save(false) }
             }
             Hairline()
-            Row(Modifier.fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            // v0.8.2: mode icons pinned row (fits 360dp), page nav pinned right,
+            // Undo appears left of nav; nothing essential scrolls off-screen.
+            Row(Modifier.fillMaxWidth(),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                for (m in listOf("Note", "Ink", "Highlight", "Sign", "Form")) {
-                    Btn(m, fill = mode == m) { mode = m }
+                for ((m, icon) in listOf("Note" to GIcon.Note, "Ink" to GIcon.Ink,
+                        "Highlight" to GIcon.Highlight, "Sign" to GIcon.Sign, "Form" to GIcon.Form)) {
+                    IconAction(icon, m, selected = mode == m, selectable = true) { mode = m }
                 }
-                Spacer(Modifier.width(8.dp))
-                Btn("Prev") { if (page > 0) page-- }
-                Txt(" ${page + 1} / $count ", 13, Dim)
-                Btn("Next") { if (page + 1 < count) page++ }
-                if (pending.isNotEmpty()) Btn("Undo mark") { pending = pending.dropLast(1) }
+            }
+            Row(Modifier.fillMaxWidth(),
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                if (pending.isNotEmpty()) IconAction(GIcon.Undo, "Undo") { pending = pending.dropLast(1) }
+                Spacer(Modifier.weight(1f))
+                IconAction(GIcon.Back, "Prev", caption = false, enabled = page > 0) { if (page > 0) page-- }
+                Txt("${page + 1}/$count", 12, Dim, maxLines = 1)
+                IconAction(GIcon.Chevron, "Next", caption = false, enabled = page + 1 < count) { if (page + 1 < count) page++ }
             }
             Hairline()
             Txt(msg, 12, T.text2)
@@ -265,7 +269,9 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         if (isCheck) {
                             val checked = (fieldValues[name] ?: value) == "true" ||
                                 (fieldValues[name] == null && value.isNotBlank() && value != "Off")
-                            Btn(if (checked) "Checked" else "Unchecked", fill = checked) {
+                            IconAction(if (checked) GIcon.Check else GIcon.Square,
+                                if (checked) "Checked" else "Unchecked",
+                                tint = if (checked) T.accent else T.text2) {
                                 fieldValues = fieldValues + (name to (!checked).toString())
                             }
                         } else {
@@ -281,8 +287,9 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         }
                         Spacer(Modifier.height(10.dp))
                     }
-                    if (fields.isNotEmpty()) Btn(if (flatten) "Flatten on save: yes" else "Flatten on save: no",
-                        fill = flatten) { flatten = !flatten }
+                    if (fields.isNotEmpty()) DialogIconAction(GIcon.Doc,
+                        if (flatten) "Flatten on save: yes" else "Flatten on save: no",
+                        tint = if (flatten) T.accent else T.text) { flatten = !flatten }
                 }
             } else {
                 Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
@@ -367,7 +374,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Btn("Clear signature") { signStrokes = emptyList() }
+                        DialogIconAction(GIcon.Trash, "Clear signature", tint = T.danger) { signStrokes = emptyList() }
                     }
                 }
             }
@@ -385,8 +392,8 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 }
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    WordAction("Cancel") { noteAt = null }
-                    WordAction("OK", primary = true) {
+                    DialogIconAction(GIcon.Close, "Cancel") { noteAt = null }
+                    DialogIconAction(GIcon.Check, "OK", tint = T.accent, bold = true) {
                         if (noteText.isNotBlank()) pending = pending + Pending.Note(page, at.x, at.y, noteText)
                         noteAt = null
                     }
@@ -399,9 +406,11 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 onDismiss = { confirmClose = false }) {
                 Spacer(Modifier.height(14.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    WordAction("Cancel") { confirmClose = false }
-                    WordAction("Discard", danger = true) { confirmClose = false; onClose() }
-                    WordAction("Save", primary = true) { confirmClose = false; save(true) }
+                    DialogIconAction(GIcon.Close, "Cancel") { confirmClose = false }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Trash, "Discard", tint = T.danger) { confirmClose = false; onClose() }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Save, "Save", tint = T.accent, bold = true) { confirmClose = false; save(true) }
                 }
             }
         }

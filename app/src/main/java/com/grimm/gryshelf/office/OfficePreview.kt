@@ -5,6 +5,8 @@ package com.grimm.gryshelf.office
 
 import android.content.Context
 import com.grimm.gryshelf.BgLog
+import com.grimm.gryshelf.GIcon
+import com.grimm.gryshelf.IconAction
 import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.util.Xml
@@ -634,21 +636,13 @@ private fun OfficePageBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.height(48.dp).clickable(enabled = page > 0, role = Role.Button) { navigation.goTo(page - 1) }
-                    .padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
-                    Text("Prev", style = MaterialTheme.typography.labelLarge,
-                        color = if (page > 0) colors.content else colors.secondaryContent)
-                }
+                IconAction(GIcon.Back, "Prev", caption = false, enabled = page > 0) { navigation.goTo(page - 1) }
                 Text(
                     "${page + 1} / $count",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.content,
                 )
-                Box(Modifier.height(48.dp).clickable(enabled = page + 1 < count, role = Role.Button) { navigation.goTo(page + 1) }
-                    .padding(horizontal = 10.dp), contentAlignment = Alignment.Center) {
-                    Text("Next", style = MaterialTheme.typography.labelLarge,
-                        color = if (page + 1 < count) colors.content else colors.secondaryContent)
-                }
+                IconAction(GIcon.Chevron, "Next", caption = false, enabled = page + 1 < count) { navigation.goTo(page + 1) }
             }
         }
         OfficeZoomButton(zoom, colors, Modifier.align(Alignment.CenterEnd), navigation::resetZoom)
@@ -663,19 +657,12 @@ private fun OfficeZoomButton(
     onClick: () -> Unit,
 ) {
     val canReset = zoom != 1f
-    Box(
-        modifier.height(48.dp).widthIn(min = 52.dp)
-            .clickable(enabled = canReset, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 6.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            "Zoom ${(zoom * 100).roundToInt()}%", style = MaterialTheme.typography.labelLarge,
-            color = if (canReset) colors.accent else colors.secondaryContent,
-        )
+    Box(modifier) {
+        IconAction(GIcon.Search, "Reset zoom ${(zoom * 100).roundToInt()}%",
+            tint = if (canReset) colors.accent else colors.secondaryContent,
+            enabled = canReset, onClick = onClick)
     }
 }
-
 @Composable
 private fun OfficePartTabs(
     document: OfficeDocument,

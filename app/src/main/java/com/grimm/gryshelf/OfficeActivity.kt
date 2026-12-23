@@ -157,11 +157,11 @@ class OfficeActivity : ComponentActivity() {
                             }, Tok.editorSub, Dim, bold = true)
                         }
                         if (editable && EditBus.editing) {
-                            IconBtn(GIcon.Rotate, "Undo") { EditBus.uno(".uno:Undo") }
-                            // word action: dirty = white + underline, clean = muted
-                            WordAction(if (EditBus.saving) "Saving..." else "Save",
-                                primary = EditBus.dirty) { doSave(false) }
-                        } else if (editable) Btn("Edit", fill = true) {
+                            IconAction(GIcon.Undo, "Undo", caption = false) { EditBus.uno(".uno:Undo") }
+                            // v0.8.2 icon save: Glacier when dirty, muted clean, no box
+                            IconAction(GIcon.Save, if (EditBus.saving) "Saving" else "Save",
+                                tint = if (EditBus.dirty) T.accent else T.text2) { doSave(false) }
+                        } else if (editable) IconAction(GIcon.Pencil, "Edit", tint = T.accent) {
                             EditBus.editing = true
                             chromeVisible = true; chromeTick++
                         }
@@ -211,11 +211,15 @@ class OfficeActivity : ComponentActivity() {
                                 Hairline()
                                 Row(Modifier.fillMaxWidth(),
                                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                    WordAction("Prev") { chromeTick++; nav.goTo(nav.index - 1) }
+                                    IconAction(GIcon.Back, "Prev", caption = false,
+                                        enabled = nav.index > 0) { chromeTick++; nav.goTo(nav.index - 1) }
                                     Txt("${nav.index + 1} / ${nav.count}" + (nav.sheetName?.let { " · $it" } ?: ""), 12, Dim)
-                                    WordAction("Next") { chromeTick++; nav.goTo(nav.index + 1) }
+                                    IconAction(GIcon.Chevron, "Next", caption = false,
+                                        enabled = nav.index + 1 < nav.count) { chromeTick++; nav.goTo(nav.index + 1) }
                                     Spacer(Modifier.weight(1f))
-                                    WordAction("Zoom ${nav.zoomPercent}%") { chromeTick++; nav.resetZoom() }
+                                    IconAction(GIcon.Search, "Reset zoom ${nav.zoomPercent}%",
+                                        tint = if (nav.zoomPercent != 100) T.accent else T.text2,
+                                        enabled = nav.zoomPercent != 100) { chromeTick++; nav.resetZoom() }
                                 }
                             }
                         })
@@ -256,11 +260,14 @@ class OfficeActivity : ComponentActivity() {
                         onDismiss = { confirmClose = false }) {
                         Spacer(Modifier.height(14.dp))
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            WordAction("Cancel") { confirmClose = false }
-                            WordAction("Discard", danger = true) {
+                            DialogIconAction(GIcon.Close, "Cancel") { confirmClose = false }
+                            Spacer(Modifier.width(10.dp))
+                            DialogIconAction(GIcon.Trash, "Discard", tint = T.danger) {
                                 confirmClose = false; EditBus.dirty = false; closeOffice()
                             }
-                            WordAction("Save", primary = true) { confirmClose = false; doSave(true) }
+                            Spacer(Modifier.width(10.dp))
+                            DialogIconAction(GIcon.Save, "Save", tint = T.accent, bold = true) {
+                                confirmClose = false; doSave(true) }
                         }
                     }
                 }
@@ -272,17 +279,33 @@ class OfficeActivity : ComponentActivity() {
     @Composable
     private fun ToolBtn(label: String, desc: String, active: Boolean = false,
                         style: TextStyle = TextStyle(), onClick: () -> Unit) {
-        Box(Modifier.heightIn(min = 48.dp).widthIn(min = Tok.toolBtn)
+        Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
             .clickable { onClick() }
-            .semantics { role = Role.Button; contentDescription = desc; selected = active }
+            .semantics(mergeDescendants = true) { role = Role.Button; contentDescription = desc; selected = active }
             .padding(horizontal = 9.dp, vertical = 8.dp),
             contentAlignment = androidx.compose.ui.Alignment.Center) {
             Column(Modifier.width(IntrinsicSize.Max),
                 horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
                 androidx.compose.foundation.text.BasicText(label,
-                    style = TextStyle(color = if (active) T.text else T.text2, fontSize = 14.sp).merge(style))
+                    style = TextStyle(color = if (active) T.accent else T.text2, fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold).merge(style))
                 Spacer(Modifier.height(3.dp))
                 Box(Modifier.fillMaxWidth().height(2.dp)
+                    .background(if (active) T.accent else Color.Transparent))
+            }
+        }
+    }
+
+
+    @Composable
+    private fun ToolIcon(kind: GIcon, desc: String, active: Boolean = false, onClick: () -> Unit) {
+        Box(Modifier.size(48.dp).clickable { onClick() }
+            .semantics(mergeDescendants = true) { role = Role.Button; contentDescription = desc; selected = active },
+            contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                Icon(kind, if (active) T.accent else T.text2, 22)
+                Spacer(Modifier.height(3.dp))
+                Box(Modifier.width(16.dp).height(2.dp)
                     .background(if (active) T.accent else Color.Transparent))
             }
         }
@@ -293,30 +316,32 @@ class OfficeActivity : ComponentActivity() {
                             onCopy: () -> Unit, onPaste: () -> Unit) {
         val st = EditBus.states
         Hairline()
-        Row(Modifier.fillMaxWidth()
+        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Row(Modifier.weight(1f)
             .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            ToolBtn("⌨", "Show keyboard") { onKeyboard() }
-            ToolBtn("↩", "Undo") { EditBus.uno(".uno:Undo") }
-            ToolBtn("↪", "Redo") { EditBus.uno(".uno:Redo") }
+            ToolIcon(GIcon.Keyboard, "Show keyboard") { onKeyboard() }
+            ToolIcon(GIcon.Undo, "Undo") { EditBus.uno(".uno:Undo") }
+            ToolIcon(GIcon.Redo, "Redo") { EditBus.uno(".uno:Redo") }
             ToolBtn("B", "Bold", st[".uno:Bold"] == true, TextStyle(fontWeight = FontWeight.Bold)) { EditBus.uno(".uno:Bold") }
             ToolBtn("I", "Italic", st[".uno:Italic"] == true, TextStyle(fontStyle = FontStyle.Italic)) { EditBus.uno(".uno:Italic") }
             ToolBtn("U", "Underline", st[".uno:Underline"] == true,
                 TextStyle(textDecoration = TextDecoration.Underline)) { EditBus.uno(".uno:Underline") }
             if (!isSheet) {
-                ToolBtn("≡", "Align left", st[".uno:LeftPara"] == true) { EditBus.uno(".uno:LeftPara") }
-                ToolBtn("≣", "Align center", st[".uno:CenterPara"] == true) { EditBus.uno(".uno:CenterPara") }
-                ToolBtn("☰", "Align right", st[".uno:RightPara"] == true) { EditBus.uno(".uno:RightPara") }
-                ToolBtn("•≡", "Bullet list", st[".uno:DefaultBullet"] == true) { EditBus.uno(".uno:DefaultBullet") }
-                ToolBtn("1≡", "Numbered list", st[".uno:DefaultNumbering"] == true) { EditBus.uno(".uno:DefaultNumbering") }
+                ToolIcon(GIcon.AlignLeft, "Align left", st[".uno:LeftPara"] == true) { EditBus.uno(".uno:LeftPara") }
+                ToolIcon(GIcon.AlignCenter, "Align center", st[".uno:CenterPara"] == true) { EditBus.uno(".uno:CenterPara") }
+                ToolIcon(GIcon.AlignRight, "Align right", st[".uno:RightPara"] == true) { EditBus.uno(".uno:RightPara") }
+                ToolIcon(GIcon.Bullet, "Bullet list", st[".uno:DefaultBullet"] == true) { EditBus.uno(".uno:DefaultBullet") }
+                ToolIcon(GIcon.Numbered, "Numbered list", st[".uno:DefaultNumbering"] == true) { EditBus.uno(".uno:DefaultNumbering") }
             }
-            ToolBtn("⧉", "Copy selection") { onCopy() }
-            ToolBtn("✂", "Cut selection") { EditBus.uno(".uno:Cut") }
-            ToolBtn("▤", "Paste") { onPaste() }
-            ToolBtn("⌫", "Backspace") { EditBus.key(EditBus.KEY_BACKSPACE, 0) }
-            ToolBtn("⏎", "Enter") { EditBus.key(EditBus.KEY_RETURN, 0) }
-            ToolBtn("Done", "Done editing") { EditBus.editing = false }
+            ToolIcon(GIcon.Copy, "Copy selection") { onCopy() }
+            ToolIcon(GIcon.Cut, "Cut selection") { EditBus.uno(".uno:Cut") }
+            ToolIcon(GIcon.Paste, "Paste") { onPaste() }
+            ToolIcon(GIcon.Backspace, "Backspace") { EditBus.key(EditBus.KEY_BACKSPACE, 0) }
+            ToolIcon(GIcon.Enter, "Enter") { EditBus.key(EditBus.KEY_RETURN, 0) }
+        }
+        IconAction(GIcon.Check, "Done", tint = T.accent) { EditBus.editing = false }
         }
     }
 
@@ -341,7 +366,8 @@ class OfficeActivity : ComponentActivity() {
                 cursorBrush = SolidColor(T.text),
                 singleLine = true,
             )
-            WordAction("Set", primary = editingDraft) {
+            IconAction(GIcon.Check, "Set",
+                tint = if (editingDraft) T.accent else T.text2) {
                 EditBus.commitCell(draft); editingDraft = false
             }
         }

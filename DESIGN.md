@@ -26,3 +26,10 @@ title-case labels; black text on colored bg; dark mode as light flipped; accent 
 more than 3 spots; more than 3 alignment lines; gesture-only paths; silent save/skip;
 ads/cloud upsell/account walls; generic dev schema without comparable research.
 Eased scrim over cover thumbnails is the named gradient need (text legibility).
+Editor actions (v0.8.2, Grimm "make it as icon"): bare Lucide-style glyphs,
+no filled boxes/pills in editors/dialogues/toolbars. Tiny caption under mode
+icons (Note/Ink/Highlight/Sign/Form) and Save/Edit/Set/Done; selected =
+Glacier glyph + dot. Save floppy, Cancel X, Discard trash (Ember), Prev/Next
+chevrons, Zoom magnifier + %. Dialogue actions icon + small text row.
+48dp invisible hits, accessibility label on every icon. Ban: boxed editor
+buttons, filled mode pills, display-size dialogue pills.
