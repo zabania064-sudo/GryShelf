@@ -418,7 +418,7 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { DocRow(d) { onDoc(d) } }
                 Spacer(Modifier.width(8.dp))
-                if (d.type in listOf("DOCX", "XLSX", "PDF"))
+                if (d.type in listOf("DOCX", "XLSX", "PPTX", "PDF"))
                     IconBtn(GIcon.Pencil, "Edit ${d.displayTitle}") { onEdit(d) }
             }
         }
@@ -873,7 +873,7 @@ fun RecentTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { DocRow(d) { onDoc(d) } }
                     Spacer(Modifier.width(8.dp))
-                    if (d.type in listOf("DOCX", "XLSX", "PDF"))
+                    if (d.type in listOf("DOCX", "XLSX", "PPTX", "PDF"))
                         IconBtn(GIcon.Pencil, "Edit ${d.displayTitle}") { onEdit(d) }
                 }
             }
@@ -904,7 +904,7 @@ fun SearchTab(db: Db, refresh: Int, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { DocRow(d) { onDoc(d) } }
                     Spacer(Modifier.width(8.dp))
-                    if (d.type in listOf("DOCX", "XLSX", "PDF"))
+                    if (d.type in listOf("DOCX", "XLSX", "PPTX", "PDF"))
                         IconBtn(GIcon.Pencil, "Edit ${d.displayTitle}") { onEdit(d) }
                 }
             }
@@ -933,7 +933,7 @@ fun EditingTab(db: Db, refresh: Int, onEdit: (Doc) -> Unit) {
         }
         Spacer(Modifier.height(10.dp))
         SegRow(Modifier.fillMaxWidth()) {
-            listOf("DOCX", "XLSX", "PDF").forEach { t ->
+            listOf("DOCX", "XLSX", "PPTX", "PDF").forEach { t ->
                 Box(Modifier.weight(1f)) { Chip(t, type == t) { type = t; query = "" } }
             }
         }

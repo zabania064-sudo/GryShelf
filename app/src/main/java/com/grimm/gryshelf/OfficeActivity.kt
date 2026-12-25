@@ -1,6 +1,6 @@
 package com.grimm.gryshelf
 
-// Office engine in :office process: DOCX/XLSX edit, PPTX read-only.
+// Office engine in :office process: DOCX/XLSX/PPTX edit (PPTX gate removed v0.9.1).
 // v0.7.3: WordCraft-style command input (DocInputView/BaseInputConnection)
 // replacing the sentinel BasicTextField that withheld Gboard composition.
 import android.app.Activity
@@ -70,7 +70,7 @@ class OfficeActivity : ComponentActivity() {
         val startPos = intent.getIntExtra("startPos", 0)
         val file = File(path)
         val ext = file.extension.lowercase()
-        val editable = ext == "docx" || ext == "xlsx"
+        val editable = ext == "docx" || ext == "xlsx" || ext == "pptx"
         BgLog.init(this)
         EditBus.reset()
         BgLog.log(this, "office", "open ext=$ext editable=$editable")
@@ -506,6 +506,7 @@ class OfficeActivity : ComponentActivity() {
         val st = EditBus.states
         var renameSheet by remember { mutableStateOf<String?>(null) }
         var confirmDeleteSheet by remember { mutableStateOf(false) }
+        var confirmDeleteSlide by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxWidth().heightIn(max = 264.dp)
             .verticalScroll(rememberScrollState())) {
             if (ext == "docx") {
@@ -673,6 +674,42 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
             }
+            if (ext == "pptx") {
+                PanelRow("Mark") {
+                    for ((name, color, rgb) in highlightColors) {
+                        Swatch(name, color, rgb) {
+                            EditBus.uno(".uno:CharBackColor",
+                                unoLong("CharBackColor", it))
+                        }
+                    }
+                    ToolBtn("None", "Remove highlight") {
+                        EditBus.uno(".uno:CharBackColor",
+                            unoLong("CharBackColor", -1L))
+                    }
+                }
+                PanelRow("Para") {
+                    ToolBtn("Justify", "Justify paragraph",
+                        st[".uno:JustifyPara"] == true) {
+                        EditBus.uno(".uno:JustifyPara")
+                    }
+                    ToolBtn("1.0", "Line spacing 1") { EditBus.uno(".uno:SpacePara1") }
+                    ToolBtn("1.5", "Line spacing 1.5") { EditBus.uno(".uno:SpacePara15") }
+                    ToolBtn("2.0", "Line spacing 2") { EditBus.uno(".uno:SpacePara2") }
+                }
+                PanelRow("Slide") {
+                    ToolBtn("Add slide", "Add slide") {
+                        EditBus.structuralUno(".uno:InsertPage",
+                            goToPart = EditBus.partIndex + 1)
+                    }
+                    ToolBtn("Duplicate", "Duplicate slide") {
+                        EditBus.structuralUno(".uno:DuplicatePage",
+                            goToPart = EditBus.partIndex + 1)
+                    }
+                    ToolBtn("Delete slide", "Delete slide") {
+                        if (EditBus.partCount > 1) confirmDeleteSlide = true
+                    }
+                }
+            }
             PanelRow("File") {
                 ToolBtn("Export PDF", "Export as PDF") { onExportPdf() }
             }
@@ -718,6 +755,22 @@ class OfficeActivity : ComponentActivity() {
                         confirmDeleteSheet = false
                         EditBus.structuralUno(".uno:Remove",
                             """{"Index":{"type":"long","value":${EditBus.partIndex}}}""",
+                            goToPart = EditBus.partIndex)
+                    }
+                }
+            }
+        }
+        if (confirmDeleteSlide) {
+            DialogueWindow("Delete slide",
+                "Delete slide ${EditBus.partIndex + 1}? Undo can bring it back before saving.",
+                onDismiss = { confirmDeleteSlide = false }) {
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { confirmDeleteSlide = false }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Trash, "Delete", tint = T.danger) {
+                        confirmDeleteSlide = false
+                        EditBus.structuralUno(".uno:DeletePage",
                             goToPart = EditBus.partIndex)
                     }
                 }
