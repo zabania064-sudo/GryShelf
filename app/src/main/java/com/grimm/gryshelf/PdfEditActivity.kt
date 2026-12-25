@@ -77,6 +77,28 @@ private sealed class Pending {
                     val text: String, val size: Float) : Pending()
 }
 
+// Helvetica stamp text is WinAnsi-encoded. One sanitizer feeds the
+// dialog preview, the on-page preview, and the saved content stream,
+// so what the user sees is exactly what saves: unsupported glyphs
+// (emoji, CJK, controls) become '?', tab becomes a space, CR drops.
+// Allowed: printable ASCII, Latin-1 supplement, and the WinAnsi
+// punctuation block (euro, curly quotes, dashes, bullet, etc.) that
+// lives above U+00FF. The old 32..255 range also passed C1 controls
+// (128..159) that WinAnsi cannot encode, failing the whole save.
+private val WINANSI_EXTRA = setOf(
+    '\u20AC', '\u201A', '\u0192', '\u201E', '\u2026', '\u2020', '\u2021',
+    '\u02C6', '\u2030', '\u0160', '\u2039', '\u0152', '\u017D', '\u2018',
+    '\u2019', '\u201C', '\u201D', '\u2022', '\u2013', '\u2014', '\u02DC',
+    '\u2122', '\u0161', '\u203A', '\u0153', '\u017E', '\u0178')
+private fun winAnsiStampText(text: String): String = text.mapNotNull { ch ->
+    when {
+        ch == '\r' -> null
+        ch == '\t' -> ' '
+        ch == '\n' || ch.code in 32..126 || ch.code in 160..255 || ch in WINANSI_EXTRA -> ch
+        else -> '?'
+    }
+}.joinToString("")
+
 class PdfEditActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -170,6 +192,14 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     }
 
     fun save(thenClose: Boolean) {
+        if (saving) return
+        if (searching) { msg = "Wait for the search to finish, then save."; return }
+        // Snapshot: marks added while the save runs (input is blocked,
+        // but an in-progress gesture/keyboard can still land) must not
+        // be wiped by the success clear below.
+        val pendingSnapshot = pending
+        val fieldSnapshot = fieldValues
+        val flattenSnapshot = flatten
         saving = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -177,7 +207,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
                     PDDocument.load(file).use { doc ->
                         if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
-                        for (item in pending) {
+                        for (item in pendingSnapshot) {
                             val pg = doc.getPage(item.page.coerceIn(0, doc.numberOfPages - 1))
                             when (item) {
                                 is Pending.Note -> {
@@ -219,11 +249,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                     }
                                 }
                                 is Pending.Text -> {
-                                    // Helvetica (WinAnsi): unsupported glyphs
-                                    // become '?' rather than failing the save.
-                                    val clean = item.text.map { ch ->
-                                        if (ch == '\n' || ch.code in 32..255) ch else '?'
-                                    }.joinToString("")
+                                    val clean = winAnsiStampText(item.text)
                                     PDPageContentStream(doc, pg, PDPageContentStream.AppendMode.APPEND, true).use { cs ->
                                         cs.beginText()
                                         cs.setFont(PDType1Font.HELVETICA, item.size)
@@ -240,13 +266,13 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             }
                         }
                         val form = doc.documentCatalog.acroForm
-                        if (form != null && fieldValues.isNotEmpty()) {
-                            for ((name, value) in fieldValues) {
+                        if (form != null && fieldSnapshot.isNotEmpty()) {
+                            for ((name, value) in fieldSnapshot) {
                                 val f = form.getField(name) ?: continue
                                 if (f is PDCheckBox) { if (value == "true") f.check() else f.unCheck() }
                                 else f.setValue(value)
                             }
-                            if (flatten) form.flatten()
+                            if (flattenSnapshot) form.flatten()
                         }
                         doc.save(temp)
                     }
@@ -259,7 +285,8 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             }
             saving = false; msg = result
             if (result.startsWith("Saved")) {
-                pending = emptyList(); fieldValues = emptyMap()
+                pending = pending - pendingSnapshot.toSet()
+                fieldValues = fieldValues.filter { (k, v) -> fieldSnapshot[k] != v }
                 if (thenClose) onClose()
             }
         }
@@ -268,40 +295,52 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     // Page operations apply immediately to the file (atomic replace,
     // one-time .bak) so pending-mark page indices can never shift
     // under unsaved marks: unsaved marks must be saved first.
+    // Race guard: the target page/dirty state are captured at entry,
+    // input is blocked while saving (overlay below + handler guards),
+    // and dirty/page are rechecked on the IO thread just before the
+    // atomic rename. If anything slipped through (keyboard into a
+    // focused field, in-progress gesture), the op aborts before the
+    // file is replaced instead of shifting marks or clobbering nav.
+    // Page/reload state is applied back on the main thread only.
     fun pageOp(op: String) {
         if (saving) return
-        if (dirty && op != "extract") {
+        if (searching) { msg = "Wait for the search to finish, then change pages."; return }
+        val opPage = page
+        val wasDirty = dirty
+        if (wasDirty && op != "extract") {
             msg = "Save your marks first, then change pages."
             return
         }
         saving = true
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
+            // message, page to land on (-1 = stay), reload the render
+            val outcome = withContext(Dispatchers.IO) {
                 try {
                     if (op == "extract") {
                         val base = file.nameWithoutExtension
-                        var dest = File(file.parentFile, "$base-p${page + 1}.pdf")
+                        var dest = File(file.parentFile, "$base-p${opPage + 1}.pdf")
                         var n = 1
                         while (dest.exists()) {
-                            dest = File(file.parentFile, "$base-p${page + 1}-$n.pdf"); n++
+                            dest = File(file.parentFile, "$base-p${opPage + 1}-$n.pdf"); n++
                         }
                         PDDocument.load(file).use { doc ->
                             if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
                             PDDocument().use { out ->
-                                out.importPage(doc.getPage(page.coerceIn(0, doc.numberOfPages - 1)))
+                                out.importPage(doc.getPage(opPage.coerceIn(0, doc.numberOfPages - 1)))
                                 out.save(dest)
                             }
                         }
                         check(dest.length() > 0) { "empty output" }
-                        return@withContext "Extracted page ${page + 1} to ${dest.name}" +
-                            if (dirty) " (unsaved marks not included)" else ""
+                        return@withContext Triple(
+                            "Extracted page ${opPage + 1} to ${dest.name}" +
+                                if (wasDirty) " (unsaved marks not included)" else "", -1, false)
                     }
                     val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
-                    var newPage = page
+                    var newPage = opPage
                     PDDocument.load(file).use { doc ->
                         if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
                         val total = doc.numberOfPages
-                        val idx = page.coerceIn(0, total - 1)
+                        val idx = opPage.coerceIn(0, total - 1)
                         val pg = doc.getPage(idx)
                         when (op) {
                             "rotate" -> pg.rotation = (pg.rotation + 90) % 360
@@ -334,21 +373,36 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         doc.save(temp)
                     }
                     check(temp.length() > 0) { "empty output" }
+                    // Recheck before replacing the file: new unsaved
+                    // marks or a page change during the op abort it.
+                    if (pending.isNotEmpty() || fieldValues.isNotEmpty() || page != opPage) {
+                        temp.delete()
+                        return@withContext Triple(
+                            "Page change cancelled: the document changed while it ran. " +
+                                "Save your marks, then try again.", -1, false)
+                    }
                     val bak = File(file.parentFile, file.name + ".bak")
                     if (!bak.exists()) file.copyTo(bak)
                     check(temp.renameTo(file)) { "atomic rename failed" }
-                    page = newPage
-                    reloadTick++
-                    "Page operation saved (original kept once as ${file.name}.bak)"
-                } catch (t: Throwable) { "Page operation failed: ${t.message}" }
+                    Triple("Page operation saved (original kept once as ${file.name}.bak)",
+                        newPage, true)
+                } catch (t: Throwable) {
+                    Triple("Page operation failed: ${t.message}", -1, false)
+                }
             }
-            saving = false; msg = result
+            saving = false; msg = outcome.first
+            if (outcome.third) {
+                // Pagination changed: old search hits are stale.
+                searchResults = emptyList()
+                if (page == opPage && outcome.second >= 0) page = outcome.second
+                reloadTick++
+            }
         }
     }
 
     fun runSearch() {
         val query = searchQuery.trim()
-        if (query.isEmpty() || searching) return
+        if (query.isEmpty() || searching || saving) return
         searching = true
         scope.launch {
             val hits = withContext(Dispatchers.IO) {
@@ -373,7 +427,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         }
     }
 
-    BackHandler { if (dirty) confirmClose = true else onClose() }
+    BackHandler { if (!saving) { if (dirty) confirmClose = true else onClose() } }
     Box(Modifier.fillMaxSize().background(T.bg)) {
         Column(Modifier.fillMaxSize().padding(8.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -391,16 +445,16 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 for ((m, icon) in listOf("Note" to GIcon.Note, "Ink" to GIcon.Ink,
                         "Highlight" to GIcon.Highlight, "Sign" to GIcon.Sign, "Form" to GIcon.Form,
                         "Text" to GIcon.Text, "Pages" to GIcon.Grid, "Search" to GIcon.Search)) {
-                    IconAction(icon, m, selected = mode == m, selectable = true) { mode = m }
+                    IconAction(icon, m, selected = mode == m, selectable = true) { if (!saving) mode = m }
                 }
             }
             Row(Modifier.fillMaxWidth(),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                if (pending.isNotEmpty()) IconAction(GIcon.Undo, "Undo") { pending = pending.dropLast(1) }
+                if (pending.isNotEmpty()) IconAction(GIcon.Undo, "Undo") { if (!saving) pending = pending.dropLast(1) }
                 Spacer(Modifier.weight(1f))
-                IconAction(GIcon.Back, "Prev", caption = false, enabled = page > 0) { if (page > 0) page-- }
+                IconAction(GIcon.Back, "Prev", caption = false, enabled = page > 0 && !saving) { if (!saving && page > 0) page-- }
                 Txt("${page + 1}/$count", 12, Dim, maxLines = 1)
-                IconAction(GIcon.Chevron, "Next", caption = false, enabled = page + 1 < count) { if (page + 1 < count) page++ }
+                IconAction(GIcon.Chevron, "Next", caption = false, enabled = page + 1 < count && !saving) { if (!saving && page + 1 < count) page++ }
             }
             Hairline()
             Txt(msg, 12, T.text2)
@@ -416,12 +470,12 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             IconAction(if (checked) GIcon.Check else GIcon.Square,
                                 if (checked) "Checked" else "Unchecked",
                                 tint = if (checked) T.accent else T.text2) {
-                                fieldValues = fieldValues + (name to (!checked).toString())
+                                if (!saving) fieldValues = fieldValues + (name to (!checked).toString())
                             }
                         } else {
                             var draft by remember(name) { mutableStateOf(fieldValues[name] ?: value) }
                             Column {
-                                BasicTextField(draft, { draft = it; fieldValues = fieldValues + (name to it) },
+                                BasicTextField(draft, { if (!saving) { draft = it; fieldValues = fieldValues + (name to it) } },
                                     Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 12.dp)
                                         .semantics { contentDescription = "Form field $name" },
                                     textStyle = TextStyle(color = T.text, fontSize = 14.sp),
@@ -433,7 +487,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     }
                     if (fields.isNotEmpty()) DialogIconAction(GIcon.Doc,
                         if (flatten) "Flatten on save: yes" else "Flatten on save: no",
-                        tint = if (flatten) T.accent else T.text) { flatten = !flatten }
+                        tint = if (flatten) T.accent else T.text) { if (!saving) flatten = !flatten }
                 }
             } else if (mode == "Pages") {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -459,7 +513,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         13, T.text2)
                     Spacer(Modifier.height(10.dp))
                     Column {
-                        BasicTextField(searchQuery, { searchQuery = it },
+                        BasicTextField(searchQuery, { if (!saving) searchQuery = it },
                             Modifier.fillMaxWidth().heightIn(min = 48.dp)
                                 .padding(vertical = 12.dp)
                                 .semantics { contentDescription = "Search text" },
@@ -474,7 +528,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     Spacer(Modifier.height(8.dp))
                     for (hit in searchResults) {
                         DialogIconAction(GIcon.Doc, "Page ${hit + 1}") {
-                            page = hit; mode = "Note"
+                            if (!saving) { page = hit; mode = "Note" }
                         }
                     }
                 }
@@ -487,6 +541,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         Canvas(Modifier.matchParentSize()
                             .pointerInput(mode, page) {
                                 detectTapGestures(onTap = { o ->
+                                    if (saving) return@detectTapGestures
                                     when (mode) {
                                         "Note" -> { noteAt = toPdf(o); noteText = "" }
                                         "Text" -> { textAt = toPdf(o); textDraft = "" }
@@ -505,6 +560,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             .pointerInput(mode, page) {
                                 detectDragGestures(
                                     onDragStart = { o ->
+                                        if (saving) return@detectDragGestures
                                         if (mode == "Ink") inkDraft = listOf(toPdf(o))
                                         if (mode == "Highlight") hlDraft = toPdf(o) to toPdf(o)
                                     },
@@ -546,7 +602,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                             color = android.graphics.Color.BLACK
                                             textSize = px
                                         }
-                                        item.text.split('\n').forEachIndexed { i, line ->
+                                        winAnsiStampText(item.text).split('\n').forEachIndexed { i, line ->
                                             canvas.nativeCanvas.drawText(
                                                 line, at.x, at.y + i * px * 1.25f, paint)
                                         }
@@ -577,7 +633,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        DialogIconAction(GIcon.Trash, "Clear signature", tint = T.danger) { signStrokes = emptyList() }
+                        DialogIconAction(GIcon.Trash, "Clear signature", tint = T.danger) { if (!saving) signStrokes = emptyList() }
                     }
                 }
             }
@@ -586,7 +642,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             DialogueWindow("Note", onDismiss = { noteAt = null }) {
                 Spacer(Modifier.height(10.dp))
                 Column {
-                    BasicTextField(noteText, { noteText = it },
+                    BasicTextField(noteText, { if (!saving) noteText = it },
                         Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(vertical = 10.dp)
                             .semantics { contentDescription = "Note text" },
                         textStyle = TextStyle(color = T.text, fontSize = 14.sp),
@@ -597,7 +653,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     DialogIconAction(GIcon.Close, "Cancel") { noteAt = null }
                     DialogIconAction(GIcon.Check, "OK", tint = T.accent, bold = true) {
-                        if (noteText.isNotBlank()) pending = pending + Pending.Note(page, at.x, at.y, noteText)
+                        if (noteText.isNotBlank() && !saving) pending = pending + Pending.Note(page, at.x, at.y, noteText)
                         noteAt = null
                     }
                 }
@@ -607,7 +663,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             DialogueWindow("Add text", onDismiss = { textAt = null }) {
                 Spacer(Modifier.height(10.dp))
                 Column {
-                    BasicTextField(textDraft, { textDraft = it },
+                    BasicTextField(textDraft, { if (!saving) textDraft = it },
                         Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(vertical = 10.dp)
                             .semantics { contentDescription = "Text to add" },
                         textStyle = TextStyle(color = T.text, fontSize = 14.sp),
@@ -625,13 +681,21 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 }
                 Txt("Added on top of the page. Existing PDF text is not edited.",
                     12, T.text2)
+                val stampPreview = winAnsiStampText(textDraft)
+                if (stampPreview != textDraft) {
+                    Txt("Some characters cannot save in this font and become ?. " +
+                        "It will save as: $stampPreview", 12, T.accent)
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     DialogIconAction(GIcon.Close, "Cancel") { textAt = null }
                     DialogIconAction(GIcon.Check, "Add", tint = T.accent, bold = true) {
-                        if (textDraft.isNotBlank()) {
-                            pending = pending + Pending.Text(page, at.x, at.y, textDraft, textSize)
-                            msg = "Text placed. Save to write it in."
+                        if (textDraft.isNotBlank() && !saving) {
+                            val clean = winAnsiStampText(textDraft)
+                            pending = pending + Pending.Text(page, at.x, at.y, clean, textSize)
+                            msg = if (clean != textDraft)
+                                "Text placed (unsupported characters became ?). Save to write it in."
+                            else "Text placed. Save to write it in."
                         }
                         textAt = null
                     }
@@ -665,6 +729,24 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     Spacer(Modifier.width(10.dp))
                     DialogIconAction(GIcon.Save, "Save", tint = T.accent, bold = true) { confirmClose = false; save(true) }
                 }
+            }
+        }
+        // Input block while a save/page op rewrites the file: without
+        // it, marks/nav/mode changes land mid-op and page indices
+        // shift under them. Consumes every pointer event on top of
+        // all content and dialogs; handler guards cover keyboard.
+        if (saving) {
+            Box(Modifier.fillMaxSize().background(Color(0x66000000))
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent().changes.forEach { it.consume() }
+                        }
+                    }
+                }
+                .semantics { contentDescription = "Working, input blocked" },
+                contentAlignment = androidx.compose.ui.Alignment.Center) {
+                Txt("Working...", 14, Paper, bold = true)
             }
         }
     }

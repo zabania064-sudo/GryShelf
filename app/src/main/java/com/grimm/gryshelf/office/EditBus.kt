@@ -51,6 +51,15 @@ object EditBus {
     var partIndex by mutableIntStateOf(0)
     var partCount by mutableIntStateOf(0)
     var partNames by mutableStateOf<List<String>>(emptyList())
+    // Engine (native) indices parallel to the visible parts above.
+    // Hidden workbook sheets are filtered out of parts/partNames, so a
+    // visible index is NOT an engine index when a hidden sheet sits
+    // before it: sheet rename/remove/insert must use these, never
+    // partIndex/partCount, or they act on the wrong sheet.
+    var partNativeIndices by mutableStateOf<List<Int>>(emptyList())
+    var enginePartCount by mutableIntStateOf(0)
+    // Every sheet name including hidden ones, for name-collision checks.
+    var allPartNames by mutableStateOf<List<String>>(emptyList())
     var partsRefreshTick by mutableIntStateOf(0)
     var requestedPart: Int = -1
     // Phase A sheet cell-edit mode (v0.9.0): double-tap opens the surface
@@ -139,6 +148,7 @@ object EditBus {
         cursorRect = null; cellRect = null; selectionRects = emptyList()
         cursorVisible = false; docReady = false; document = null; format = null
         partIndex = 0; partCount = 0; partNames = emptyList()
+        partNativeIndices = emptyList(); enginePartCount = 0; allPartNames = emptyList()
         partsRefreshTick = 0; requestedPart = -1
         invalidateTick = 0; tapTick = 0; lastInvalidate = null
         cellEditActive = false; cellEditTick = 0

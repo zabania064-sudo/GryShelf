@@ -504,8 +504,11 @@ class OfficeActivity : ComponentActivity() {
     private fun FormatPanel(ext: String, onExportPdf: () -> Unit,
                             onWordCount: () -> Unit) {
         val st = EditBus.states
-        var renameSheet by remember { mutableStateOf<String?>(null) }
-        var confirmDeleteSheet by remember { mutableStateOf(false) }
+        // Sheet dialog targets captured at open: name, engine index,
+        // visible index. Hidden sheets shift engine vs visible, and
+        // the current part must not be re-read at confirm time.
+        var renameSheet by remember { mutableStateOf<Triple<String, Int, Int>?>(null) }
+        var confirmDeleteSheet by remember { mutableStateOf<Triple<String, Int, Int>?>(null) }
         var confirmDeleteSlide by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxWidth().heightIn(max = 264.dp)
             .verticalScroll(rememberScrollState())) {
@@ -659,18 +662,28 @@ class OfficeActivity : ComponentActivity() {
                 }
                 PanelRow("Sheet") {
                     ToolBtn("Add sheet", "Add sheet") {
-                        var n = EditBus.partCount + 1
-                        while ("Sheet$n" in EditBus.partNames) n++
+                        if (EditBus.enginePartCount == 0) return@ToolBtn
+                        // Append after ALL sheets (hidden included) at the
+                        // engine count; it lands last among visible parts.
+                        var n = EditBus.enginePartCount + 1
+                        while ("Sheet$n" in EditBus.allPartNames) n++
                         EditBus.structuralUno(".uno:Insert",
-                            unoNameIndex("Sheet$n", EditBus.partCount),
+                            unoNameIndex("Sheet$n", EditBus.enginePartCount),
                             goToPart = EditBus.partCount)
                     }
                     ToolBtn("Rename", "Rename sheet") {
-                        renameSheet = EditBus.partNames
-                            .getOrElse(EditBus.partIndex) { "" }
+                        if (EditBus.partNativeIndices.size != EditBus.partCount) return@ToolBtn
+                        renameSheet = Triple(
+                            EditBus.partNames.getOrElse(EditBus.partIndex) { "" },
+                            EditBus.partNativeIndices.getOrElse(EditBus.partIndex) { EditBus.partIndex },
+                            EditBus.partIndex)
                     }
                     ToolBtn("Delete sheet", "Delete sheet") {
-                        if (EditBus.partCount > 1) confirmDeleteSheet = true
+                        if (EditBus.partCount > 1 &&
+                            EditBus.partNativeIndices.size == EditBus.partCount) confirmDeleteSheet = Triple(
+                            EditBus.partNames.getOrElse(EditBus.partIndex) { "this sheet" },
+                            EditBus.partNativeIndices.getOrElse(EditBus.partIndex) { EditBus.partIndex },
+                            EditBus.partIndex)
                     }
                 }
             }
@@ -714,7 +727,7 @@ class OfficeActivity : ComponentActivity() {
                 ToolBtn("Export PDF", "Export as PDF") { onExportPdf() }
             }
         }
-        renameSheet?.let { current ->
+        renameSheet?.let { (current, engineIndex, visibleIndex) ->
             var draft by remember(current) { mutableStateOf(current) }
             DialogueWindow("Rename sheet", onDismiss = { renameSheet = null }) {
                 Spacer(Modifier.height(10.dp))
@@ -732,30 +745,29 @@ class OfficeActivity : ComponentActivity() {
                     DialogIconAction(GIcon.Close, "Cancel") { renameSheet = null }
                     DialogIconAction(GIcon.Check, "Rename", tint = T.accent, bold = true) {
                         val name = draft.trim()
-                        if (name.isNotEmpty() && name !in EditBus.partNames) {
+                        if (name.isNotEmpty() && name !in EditBus.allPartNames) {
                             EditBus.structuralUno(".uno:Name",
-                                unoNameIndex(name, EditBus.partIndex),
-                                goToPart = EditBus.partIndex)
+                                unoNameIndex(name, engineIndex),
+                                goToPart = visibleIndex)
                         }
                         renameSheet = null
                     }
                 }
             }
         }
-        if (confirmDeleteSheet) {
-            val name = EditBus.partNames.getOrElse(EditBus.partIndex) { "this sheet" }
+        confirmDeleteSheet?.let { (name, engineIndex, visibleIndex) ->
             DialogueWindow("Delete sheet",
                 "Delete $name? Undo can bring it back before saving.",
-                onDismiss = { confirmDeleteSheet = false }) {
+                onDismiss = { confirmDeleteSheet = null }) {
                 Spacer(Modifier.height(14.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    DialogIconAction(GIcon.Close, "Cancel") { confirmDeleteSheet = false }
+                    DialogIconAction(GIcon.Close, "Cancel") { confirmDeleteSheet = null }
                     Spacer(Modifier.width(10.dp))
                     DialogIconAction(GIcon.Trash, "Delete", tint = T.danger) {
-                        confirmDeleteSheet = false
+                        confirmDeleteSheet = null
                         EditBus.structuralUno(".uno:Remove",
-                            """{"Index":{"type":"long","value":${EditBus.partIndex}}}""",
-                            goToPart = EditBus.partIndex)
+                            """{"Index":{"type":"long","value":$engineIndex}}""",
+                            goToPart = visibleIndex)
                     }
                 }
             }

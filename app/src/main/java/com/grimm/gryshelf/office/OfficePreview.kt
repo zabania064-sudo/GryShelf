@@ -197,19 +197,25 @@ internal object OfficeRenderer {
             }
             BgLog.log("office", "message callback registered")
             opened.initializeForRendering()
+            var engineTotal = 1
+            var allNames = listOf("")
             val parts = when (format) {
                 OfficeFormat.WORD -> listOf(OfficePart(0, ""))
                 OfficeFormat.SLIDES, OfficeFormat.PDF ->
                     List(opened.getParts().also { check(it in 1..10_000) }) { OfficePart(it, "") }
+                        .also { engineTotal = it.size; allNames = List(it.size) { "" } }
                 OfficeFormat.WORKBOOK -> {
-                    List(opened.getParts().also { check(it in 1..10_000) }) { index ->
+                    val all = List(opened.getParts().also { check(it in 1..10_000) }) { index ->
                         OfficePart(index, checkNotNull(opened.getPartName(index)))
-                    }.filterNot { it.name in hidden }.also { check(it.isNotEmpty()) }
+                    }
+                    engineTotal = all.size
+                    allNames = all.map { it.name }
+                    all.filterNot { it.name in hidden }.also { check(it.isNotEmpty()) }
                 }
             }
             val wordPages = if (format == OfficeFormat.WORD) readWordPages(opened.getPartPageRectangles())
                 else emptyList()
-            return OfficeDocument(opened, directory, parts, wordPages, isPdf, hidden).also {
+            return OfficeDocument(opened, directory, parts, wordPages, isPdf, hidden, engineTotal, allNames).also {
                 EditBus.document = it; EditBus.format = format; EditBus.docReady = true
             }
         } catch (error: Throwable) {
@@ -311,7 +317,14 @@ internal class OfficeDocument(
     wordPages: List<IntRect>,
     isPdf: Boolean,
     private val hiddenNames: Set<String> = emptySet(),
+    enginePartCount: Int = parts.size,
+    allPartNames: List<String> = parts.map { it.name },
 ) {
+    // Engine totals including hidden sheets (see EditBus mirrors).
+    var enginePartCount: Int = enginePartCount
+        private set
+    var allPartNames: List<String> = allPartNames
+        private set
     // Mutable: sheet/slide structural ops change engine parts; the
     // open-time list goes stale until refreshParts re-reads it.
     var parts: List<OfficePart> = parts
@@ -324,6 +337,8 @@ internal class OfficeDocument(
         val total = document.getParts()
         if (total !in 1..10_000) return
         val all = List(total) { OfficePart(it, document.getPartName(it).orEmpty()) }
+        enginePartCount = total
+        allPartNames = all.map { it.name }
         parts = if (format == OfficeFormat.WORKBOOK) {
             all.filterNot { it.name in hiddenNames }.ifEmpty { all }
         } else all
@@ -611,6 +626,9 @@ fun OfficePreview(
         EditBus.partIndex = partSafe
         EditBus.partCount = loaded.parts.size
         EditBus.partNames = loaded.parts.map { it.name }
+        EditBus.partNativeIndices = loaded.parts.map { it.nativeIndex }
+        EditBus.enginePartCount = loaded.enginePartCount
+        EditBus.allPartNames = loaded.allPartNames
     }
     val sheetViewports = remember(loaded) { mutableMapOf<Int, MutableState<OfficeViewport>>() }
     val viewportState = if (format == OfficeFormat.WORKBOOK) {
