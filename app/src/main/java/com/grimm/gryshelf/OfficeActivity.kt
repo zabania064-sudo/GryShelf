@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
+import android.net.Uri
 import android.os.Process
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
@@ -98,12 +99,19 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
                 fun requestClose() {
+                    // Never close/discard mid write-back: the original
+                    // is being truncated+rewritten on a thread.
+                    if (EditBus.saving) { msg = "Saving to original file, wait..."; return }
                     if (EditBus.dirty) confirmClose = true else closeOffice()
                 }
                 fun doSave(thenClose: Boolean) {
+                    if (EditBus.saving) { msg = "Save already in progress..."; return }
                     // Save must not bypass a pending cell draft: commit it
                     // first; LOK-queue order puts paste+Enter before saveAs.
                     EditBus.commitCellEdit()
+                    // Capture depth BEFORE saveAs: edits during save
+                    // queue after it in LOK order and must stay dirty.
+                    val depthAtSave = EditBus.currentDepth()
                     val temp = File(cacheDir, "edit-save.$ext")
                     EditBus.saveTo(temp, ext) { ok, err ->
                         if (!ok) { msg = err; BgLog.log(this@OfficeActivity, "edit", "save failed"); return@saveTo }
@@ -115,10 +123,51 @@ class OfficeActivity : ComponentActivity() {
                             temp.copyTo(staging, overwrite = true)
                             check(staging.length() == temp.length() && staging.length() > 0) { "staging size mismatch" }
                             check(staging.renameTo(file)) { "atomic rename failed" }
-                            EditBus.markSaved()
-                            msg = "Saved"
-                            BgLog.log(this@OfficeActivity, "edit", "save ok")
-                            if (thenClose) closeOffice()
+                            // Write back to the original NOW (v0.9.2):
+                            // intent/SAF files live in cache here, and
+                            // copy-back-on-close meant Save showed
+                            // "Saved" while the original file the user
+                            // opened stayed unchanged until exit.
+                            val srcUri = docUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                            if (srcUri == null || srcUri.scheme == "file") {
+                                EditBus.markSavedDepth(depthAtSave)
+                                msg = "Saved"
+                                BgLog.log(this@OfficeActivity, "edit", "save ok local")
+                                if (thenClose && !EditBus.dirty && !EditBus.cellEditActive) closeOffice()
+                                else if (thenClose) msg = "Saved. New edits since save are unsaved." 
+                            } else {
+                                msg = "Saving to original file..."
+                                EditBus.saving = true
+                                Thread {
+                                    val ok = try {
+                                        contentResolver.openOutputStream(srcUri, "wt")?.use { out ->
+                                            file.inputStream().use { it.copyTo(out) }
+                                        } ?: throw IllegalStateException("no output stream")
+                                        true
+                                    } catch (t: Throwable) {
+                                        ErrLog.add("office-writeback", t); false
+                                    }
+                                    BgLog.log(this@OfficeActivity, "edit", "writeback ok=$ok")
+                                    runOnUiThread {
+                                        EditBus.saving = false
+                                        if (ok) {
+                                            EditBus.markSavedDepth(depthAtSave)
+                                            try { File(filesDir, "office-writeback.ok")
+                                                .writeText(docUri + "\n" + file.lastModified() + "\n" + file.length()) }
+                                            catch (_: Throwable) {}
+                                            msg = "Saved to original file"
+                                            if (thenClose && !EditBus.dirty && !EditBus.cellEditActive) closeOffice()
+                                            else if (thenClose) msg = "Saved to original. New edits since save are unsaved." 
+                                        } else {
+                                            // Original may be read-only
+                                            // (VIEW grant without write).
+                                            // Keep dirty so close prompts;
+                                            // never claim the original saved.
+                                            msg = "Saved in GryShelf copy only. Original file is read-only or unavailable."
+                                        }
+                                    }
+                                }.start()
+                            }
                         } catch (t: Throwable) {
                             msg = "Save failed: ${t.message}"
                             BgLog.log(this@OfficeActivity, "edit", "save replace failed")
@@ -126,6 +175,7 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
                 fun doExportPdf() {
+                    if (EditBus.saving) { msg = "Save in progress, wait..."; return }
                     // Export a PDF copy beside the original; the working
                     // document and its dirty state are untouched.
                     EditBus.commitCellEdit()
@@ -348,7 +398,8 @@ class OfficeActivity : ComponentActivity() {
                             DialogIconAction(GIcon.Close, "Cancel") { confirmClose = false }
                             Spacer(Modifier.width(10.dp))
                             DialogIconAction(GIcon.Trash, "Discard", tint = T.danger) {
-                                confirmClose = false; EditBus.markClean(); closeOffice()
+                                if (EditBus.saving) { msg = "Saving to original file, wait..." }
+                                else { confirmClose = false; EditBus.markClean(); closeOffice() }
                             }
                             Spacer(Modifier.width(10.dp))
                             DialogIconAction(GIcon.Save, "Save", tint = T.accent, bold = true) {
@@ -627,15 +678,56 @@ class OfficeActivity : ComponentActivity() {
                         st[".uno:ToggleMergeCells"] == true) {
                         EditBus.structuralUno(".uno:ToggleMergeCells")
                     }
+                    // Freeze is honored client-side (v0.9.2): set
+                    // EditBus freeze for the surface strips AND send
+                    // the UNO so the saved file carries the pane.
+                    val nativePart = EditBus.partNativeIndices
+                        .getOrElse(EditBus.partIndex) { EditBus.partIndex }
+                    val curFreeze = EditBus.freezeFor(nativePart)
                     ToolBtn("Freeze", "Freeze panes at cell",
-                        st[".uno:FreezePanes"] == true) {
-                        EditBus.structuralUno(".uno:FreezePanes")
+                        curFreeze.first > 0 || curFreeze.second > 0) {
+                        if (curFreeze.first > 0 || curFreeze.second > 0) {
+                            EditBus.setFreeze(nativePart, 0, 0)
+                            EditBus.structuralUno(".uno:FreezePanes")
+                        } else {
+                            val addr = EditBus.cellAddress
+                            val colLetters = addr.takeWhile { it.isLetter() }
+                            val rowNum = addr.dropWhile { it.isLetter() }
+                                .takeWhile { it.isDigit() }.toIntOrNull() ?: 1
+                            val colNum = colLetters.fold(0) { acc, c ->
+                                acc * 26 + (c.uppercaseChar() - 'A' + 1) }
+                            var rows = (rowNum - 1).coerceAtLeast(0)
+                            val cols = (colNum - 1).coerceAtLeast(0)
+                            if (rows == 0 && cols == 0) {
+                                EditBus.setFreeze(nativePart, 1, 0)
+                                EditBus.structuralUno(".uno:FreezePanesRow")
+                            } else {
+                                EditBus.setFreeze(nativePart, rows, cols)
+                                EditBus.structuralUno(".uno:FreezePanes")
+                            }
+                        }
                     }
-                    ToolBtn("Freeze row", "Freeze top row") {
-                        EditBus.structuralUno(".uno:FreezePanesRow")
+                    ToolBtn("Freeze row", "Freeze top row", curFreeze.first > 0) {
+                        if (curFreeze.first > 0) {
+                            EditBus.setFreeze(nativePart, 0, curFreeze.second)
+                            EditBus.structuralUno(
+                                if (curFreeze.second > 0) ".uno:FreezePanesColumn"
+                                else ".uno:FreezePanes")
+                        } else {
+                            EditBus.setFreeze(nativePart, 1, curFreeze.second)
+                            EditBus.structuralUno(".uno:FreezePanesRow")
+                        }
                     }
-                    ToolBtn("Freeze col", "Freeze first column") {
-                        EditBus.structuralUno(".uno:FreezePanesColumn")
+                    ToolBtn("Freeze col", "Freeze first column", curFreeze.second > 0) {
+                        if (curFreeze.second > 0) {
+                            EditBus.setFreeze(nativePart, curFreeze.first, 0)
+                            EditBus.structuralUno(
+                                if (curFreeze.first > 0) ".uno:FreezePanesRow"
+                                else ".uno:FreezePanes")
+                        } else {
+                            EditBus.setFreeze(nativePart, curFreeze.first, 1)
+                            EditBus.structuralUno(".uno:FreezePanesColumn")
+                        }
                     }
                 }
                 PanelRow("Row") {
@@ -765,6 +857,9 @@ class OfficeActivity : ComponentActivity() {
                     Spacer(Modifier.width(10.dp))
                     DialogIconAction(GIcon.Trash, "Delete", tint = T.danger) {
                         confirmDeleteSheet = null
+                        // Native indices shift; freeze map would land
+                        // on the wrong sheet. Clear, user re-freezes.
+                        EditBus.clearFreeze()
                         EditBus.structuralUno(".uno:Remove",
                             """{"Index":{"type":"long","value":$engineIndex}}""",
                             goToPart = visibleIndex)

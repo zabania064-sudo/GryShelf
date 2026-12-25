@@ -605,7 +605,15 @@ fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null,
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) { result ->
         syncProgress()
         val parsed = Uri.parse(doc.uri)
-        if (parsed.scheme != "file" && file.lastModified() > launchedAt && launchedAt > 0) {
+        // Immediate write-back in the editor already saved this exact
+        // cache file to the original; do not rewrite it on close.
+        val alreadyWritten = try {
+            val marker = File(ctx.filesDir, "office-writeback.ok").readText().trim().lines()
+            marker.size >= 3 && marker[0] == doc.uri &&
+                marker[1].toLongOrNull() == file.lastModified() &&
+                marker[2].toLongOrNull() == file.length()
+        } catch (_: Throwable) { false }
+        if (!alreadyWritten && parsed.scheme != "file" && file.lastModified() > launchedAt && launchedAt > 0) {
             AppScope.launch {
                 val ok = try {
                         ctx.contentResolver.openOutputStream(parsed, "wt")?.use { out ->

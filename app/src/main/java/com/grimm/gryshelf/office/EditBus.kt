@@ -27,6 +27,10 @@ object EditBus {
     private var savedDepth = 0
     fun markDirty() { editDepth++; dirty = editDepth != savedDepth }
     fun markSaved() { savedDepth = editDepth; dirty = false }
+    fun currentDepth(): Int = editDepth
+    // Only the depth captured at save start is saved; edits made during
+    // an async write-back stay dirty instead of being silently cleared.
+    fun markSavedDepth(depth: Int) { savedDepth = depth; dirty = editDepth != savedDepth }
     fun markClean() { editDepth = 0; savedDepth = 0; dirty = false }
     var saving by mutableStateOf(false)
     var status by mutableStateOf("")
@@ -62,6 +66,20 @@ object EditBus {
     var allPartNames by mutableStateOf<List<String>>(emptyList())
     var partsRefreshTick by mutableIntStateOf(0)
     var requestedPart: Int = -1
+    // Freeze panes (v0.9.2): LOK tile paint ignores engine freeze, so
+    // the client renders frozen strips itself. Keyed by ENGINE part
+    // index -> (rows, cols). initialFreeze comes from the file's own
+    // <pane> element; freezeByPart is the user's in-session override
+    // (0,0 = explicitly unfrozen, beats the file).
+    var freezeByPart by mutableStateOf<Map<Int, Pair<Int, Int>>>(emptyMap())
+    var initialFreeze: Map<Int, Pair<Int, Int>> = emptyMap()
+    fun freezeFor(nativePart: Int): Pair<Int, Int> =
+        freezeByPart[nativePart] ?: initialFreeze[nativePart] ?: (0 to 0)
+    fun clearFreeze() { freezeByPart = emptyMap(); initialFreeze = emptyMap() }
+    fun setFreeze(nativePart: Int, rows: Int, cols: Int) {
+        freezeByPart = freezeByPart + (nativePart to (rows.coerceIn(0, 100) to cols.coerceIn(0, 100)))
+        forceInvalidate("freeze", immediate = true)
+    }
     // Phase A sheet cell-edit mode (v0.9.0): double-tap opens the surface
     // editor instead of engine in-cell edit, which was the laggy path on
     // device. v0.9.1: the editor is an in-cell overlay (OfficePreview)
@@ -150,6 +168,7 @@ object EditBus {
         partIndex = 0; partCount = 0; partNames = emptyList()
         partNativeIndices = emptyList(); enginePartCount = 0; allPartNames = emptyList()
         partsRefreshTick = 0; requestedPart = -1
+        freezeByPart = emptyMap(); initialFreeze = emptyMap()
         invalidateTick = 0; tapTick = 0; lastInvalidate = null
         cellEditActive = false; cellEditTick = 0
         cellEditCancelTick = 0; cellEditCommitTick = 0; cellEditEndTick = 0

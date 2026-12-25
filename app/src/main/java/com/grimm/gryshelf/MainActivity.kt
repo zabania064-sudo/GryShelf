@@ -91,6 +91,20 @@ class MainActivity : ComponentActivity() {
         db = Db(this)
         BgLog.log(this, "app", "start")
         val viewUri = intent?.data?.toString()
+        // Intent-opened file: persist the grant when offered so Save
+        // write-back still works after restart (v0.9.2). VIEW grants
+        // are often read-only; write-back failure is reported honestly
+        // in the editor instead of claiming the original saved.
+        // Persist only when write is offered: read-only intent grants
+        // accumulating can evict the Documents folder grant (cap ~128).
+        if (viewUri != null && intent.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0 &&
+            intent.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0) {
+            try {
+                contentResolver.takePersistableUriPermission(intent.data!!,
+                    intent.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+            } catch (t: Throwable) { ErrLog.add("intent-grant", t) }
+        }
         setContent { App(db, viewUri) }
     }
 }
@@ -184,19 +198,40 @@ fun App(db: Db, viewUri: String?) {
     }
 
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
+        if (uri == null) {
+            status = "Folder add cancelled. Nothing changed."
+        } else {
+            var readOnly = false
             try {
                 ctx.contentResolver.takePersistableUriPermission(uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             } catch (t: Throwable) {
                 // some providers offer read-only; persist read rather than losing the grant entirely
-                try { ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-                catch (t2: Throwable) { ErrLog.add("saf-grant", t2) }
+                try {
+                    ctx.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    readOnly = true
+                } catch (t2: Throwable) {
+                    ErrLog.add("saf-grant", t2)
+                    status = "Folder grant failed. Nothing was added."
+                    Toast.makeText(ctx, status, Toast.LENGTH_LONG).show()
+                    return@rememberLauncherForActivityResult
+                }
             }
-            status = "Scanning folder..."
+            // Immediate feedback (v0.9.2): granting Documents used to
+            // look like nothing happened, status lived on other tabs.
+            val folderName = try {
+                DocumentsContract.getTreeDocumentId(uri)
+                    .substringAfterLast(':').substringAfterLast('/')
+                    .ifBlank { "folder" }
+            } catch (t: Throwable) { "folder" }
+            status = "Folder added: $folderName" + (if (readOnly) " (read-only)" else "") + ". Scanning..."
+            Toast.makeText(ctx, status, Toast.LENGTH_SHORT).show()
             scope.launch {
                 val n = withContext(Dispatchers.IO) { scanTree(ctx, db, uri) }
-                status = "Indexed ${n.count} documents" + if (n.complete) "" else " (partial scan; nothing removed)"; refresh++
+                status = "Indexed ${n.count} documents from $folderName" +
+                    if (n.complete) "" else " (partial scan; nothing removed)"
+                Toast.makeText(ctx, status, Toast.LENGTH_SHORT).show()
+                refresh++
             }
         }
     }
@@ -236,6 +271,7 @@ fun App(db: Db, viewUri: String?) {
             is Screen.Reader -> ReaderScreen(db, s.doc, onBack = { screen = Screen.Tabs; refresh++ })
             is Screen.Editor -> EditorScreen(db, s.doc, onDone = { screen = Screen.Tabs; refresh++ })
             is Screen.Settings -> SettingsScreen(
+                status = status,
                 onBack = { screen = Screen.Tabs },
                 onAddFolder = { folderLauncher.launch(null) },
                 onRescan = { rescanAll() })
@@ -271,7 +307,7 @@ fun App(db: Db, viewUri: String?) {
                                     onSelecting = { librarySelecting = it })
                                 3 -> SearchTab(db, refresh, onDoc = { openDoc(it) },
                                     onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
-                                else -> SettingsScreen(embedded = true,
+                                else -> SettingsScreen(embedded = true, status = status,
                                     onBack = { scope.launch { pager.animateScrollToPage(0) } },
                                     onAddFolder = { folderLauncher.launch(null) },
                                     onRescan = { rescanAll() })
@@ -1035,11 +1071,33 @@ fun EditorScreen(db: Db, doc: Doc, onDone: () -> Unit) {
 
 // ---------- Settings: appearance, storage, quiet diagnostics ----------
 @Composable
-fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> Unit, embedded: Boolean = false) {
+fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> Unit, embedded: Boolean = false, status: String = "") {
     val ctx = LocalContext.current
     var logOn by remember { mutableStateOf(BgLog.enabled(ctx)) }
     var msg by remember { mutableStateOf("") }
-    val allFiles = android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()
+    var allFiles by remember { mutableStateOf(
+        android.os.Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) }
+    var openingAllFiles by remember { mutableStateOf(false) }
+    var lastAllFilesTap by remember { mutableStateOf(0L) }
+    // Re-read grant state on return from system settings; blank-screen
+    // devices come back here with feedback instead of silence.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                val now = android.os.Build.VERSION.SDK_INT >= 30 &&
+                    Environment.isExternalStorageManager()
+                if (openingAllFiles) {
+                    msg = if (now) "All-files access granted. Tap Rescan storage."
+                    else "All-files access not granted. If that screen was blank, use Add folder instead."
+                }
+                allFiles = now
+                openingAllFiles = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     Column(Modifier.fillMaxSize()
         .then(if (embedded) Modifier else Modifier.padding(horizontal = 20.dp, vertical = 16.dp))
         .verticalScroll(rememberScrollState())) {
@@ -1062,15 +1120,46 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         SectionLabel("Storage")
         Spacer(Modifier.height(10.dp))
         if (!allFiles) {
-            Btn("Allow all-files access", fill = true, wide = true) {
+            Btn(if (openingAllFiles) "Opening system settings..." else "Allow all-files access",
+                fill = true, wide = true) {
+                // Debounce: stacked taps stacked blank system screens
+                // with no way back (TestingBot defect).
+                val nowMs = System.currentTimeMillis()
+                if (openingAllFiles || nowMs - lastAllFilesTap < 1500) return@Btn
+                lastAllFilesTap = nowMs
+                openingAllFiles = true
+                msg = "Opening system settings. If the screen is blank, press Back and use Add folder instead."
                 try {
                     ctx.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                         Uri.parse("package:" + ctx.packageName)))
                 } catch (t: Throwable) {
                     try { ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
-                    catch (t2: Throwable) { ErrLog.add("allfiles-settings", t2) }
+                    catch (t2: Throwable) {
+                        try {
+                            ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + ctx.packageName)))
+                            msg = "Open Permissions / Special app access there, or use Add folder instead."
+                        } catch (t3: Throwable) {
+                            ErrLog.add("allfiles-settings", t3)
+                            openingAllFiles = false
+                            msg = "Could not open system settings. Use Add folder instead."
+                        }
+                    }
                 }
             }
+            Spacer(Modifier.height(6.dp))
+            Txt("Optional. Add folder below works without it and is the safer grant.", 13, T.text2)
+            Spacer(Modifier.height(10.dp))
+        } else {
+            Txt("All-files access granted.", 14, T.text2)
+            Spacer(Modifier.height(10.dp))
+        }
+        if (status.isNotBlank()) {
+            Txt(status, 14, T.text)
+            Spacer(Modifier.height(10.dp))
+        }
+        if (msg.isNotBlank()) {
+            Txt(msg, 14, T.text)
             Spacer(Modifier.height(10.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1080,7 +1169,7 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         Spacer(Modifier.height(22.dp))
         SectionLabel("About")
         Spacer(Modifier.height(10.dp))
-        Txt("GryShelf 0.9.1\nYour documents stay on this device. No account, no cloud, no ads.", 14, T.text2)
+        Txt("GryShelf 0.9.2\nYour documents stay on this device. No account, no cloud, no ads.", 14, T.text2)
         Spacer(Modifier.height(24.dp))
         SectionLabel("Diagnostics")
         Spacer(Modifier.height(10.dp))

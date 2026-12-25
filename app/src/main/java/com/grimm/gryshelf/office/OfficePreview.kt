@@ -181,13 +181,16 @@ internal object OfficeRenderer {
         try {
             val source = file.copyTo(File(directory, "preview.${format.extension}"))
             val isPdf = format == OfficeFormat.PDF
+            var freezeByName: Map<String, Pair<Int, Int>> = emptyMap()
             val hidden = if (isPdf) {
                 val header = ByteArray(minOf(source.length(), 1024L).toInt())
                 DataInputStream(source.inputStream()).use { it.readFully(header) }
                 check(header.toString(Charsets.ISO_8859_1).contains("%PDF-")) { "Invalid PDF header" }
                 emptySet()
             } else {
-                inspectPackage(source, format)
+                val inspected = inspectPackage(source, format)
+                freezeByName = inspected.second
+                inspected.first
             }
             opened = checkNotNull(office.open(source.toURI().toASCIIString())) { "Office file could not be loaded" }
             if (isPdf) check(opened.getDocumentType() == Document.TYPE_DRAWING)
@@ -216,7 +219,16 @@ internal object OfficeRenderer {
             val wordPages = if (format == OfficeFormat.WORD) readWordPages(opened.getPartPageRectangles())
                 else emptyList()
             return OfficeDocument(opened, directory, parts, wordPages, isPdf, hidden, engineTotal, allNames).also {
-                EditBus.document = it; EditBus.format = format; EditBus.docReady = true
+                EditBus.document = it; EditBus.format = format
+                // Honor the file's own freeze panes client-side (tile
+                // paint ignores engine freeze): map sheet name -> engine
+                // index. User toggles override via freezeByPart.
+                if (format == OfficeFormat.WORKBOOK && freezeByName.isNotEmpty()) {
+                    EditBus.initialFreeze = allNames.mapIndexedNotNull { index, name ->
+                        freezeByName[name]?.let { index to it }
+                    }.toMap()
+                }
+                EditBus.docReady = true
             }
         } catch (error: Throwable) {
             try {
@@ -253,7 +265,7 @@ internal object OfficeRenderer {
         }
     }
 
-    private fun inspectPackage(source: File, format: OfficeFormat): Set<String> {
+    private fun inspectPackage(source: File, format: OfficeFormat): Pair<Set<String>, Map<String, Pair<Int, Int>>> {
         try {
             return ZipFile(source).use { archive ->
                 val entries = archive.entries()
@@ -278,8 +290,8 @@ internal object OfficeRenderer {
                         readElements(archive, entry) { check(it.name != "ddeLink" && it.name != "oleLink") }
                     }
                 }
-                if (format != OfficeFormat.WORKBOOK) return@use emptySet()
-                buildSet {
+                if (format != OfficeFormat.WORKBOOK) return@use emptySet<String>() to emptyMap()
+                val hidden = buildSet {
                     readElements(archive, checkNotNull(archive.getEntry("xl/workbook.xml"))) { parser ->
                         val state = parser.getAttributeValue(null, "state")
                         if (parser.name == "sheet" && (state == "hidden" || state == "veryHidden")) {
@@ -287,9 +299,66 @@ internal object OfficeRenderer {
                         }
                     }
                 }
+                hidden to readFreezePanes(archive)
             }
         } catch (error: XmlPullParserException) {
             throw IOException("Invalid Office package metadata", error)
+        }
+    }
+
+    // Freeze panes from xl/worksheets/*.xml <pane ySplit xSplit
+    // state="frozen">, keyed by sheet name via workbook.xml + rels.
+    // Worksheet XML can be megabytes (stress files); <pane> sits in
+    // sheetViews near the top, so scan only the first 64KB as text.
+    private fun readFreezePanes(archive: ZipFile): Map<String, Pair<Int, Int>> {
+        return try {
+            val relTargets = mutableMapOf<String, String>()
+            archive.getEntry("xl/_rels/workbook.xml.rels")?.let { rels ->
+                readElements(archive, rels) { parser ->
+                    if (parser.name == "Relationship") {
+                        val id = parser.getAttributeValue(null, "Id")
+                        val target = parser.getAttributeValue(null, "Target")
+                        if (id != null && target != null) relTargets[id] = target
+                    }
+                }
+            }
+            val sheetTargets = mutableListOf<Pair<String, String>>()
+            readElements(archive, checkNotNull(archive.getEntry("xl/workbook.xml"))) { parser ->
+                if (parser.name == "sheet") {
+                    val name = parser.getAttributeValue(null, "name") ?: return@readElements
+                    val rid = parser.getAttributeValue(
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id")
+                        ?: parser.getAttributeValue(null, "r:id") ?: return@readElements
+                    val target = relTargets[rid] ?: return@readElements
+                    sheetTargets += name to target.trimStart('/').let { if (it.startsWith("xl/")) it else "xl/$it" }
+                }
+            }
+            val paneRe = Regex("<(?:\\w+:)?pane\\b[^>]*>")
+            fun attr(tag: String, key: String): String? =
+                Regex(key + "=\"([^\"]*)\"").find(tag)?.groupValues?.get(1)
+            buildMap {
+                for ((name, path) in sheetTargets) {
+                    val entry = archive.getEntry(path) ?: continue
+                    val head = archive.getInputStream(entry).use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        var n = 0
+                        while (n < buf.size) {
+                            val r = input.read(buf, n, buf.size - n)
+                            if (r < 0) break
+                            n += r
+                        }
+                        String(buf, 0, n, Charsets.UTF_8)
+                    }
+                    val tag = paneRe.find(head)?.value ?: continue
+                    if (attr(tag, "state") != "frozen") continue
+                    val rows = (attr(tag, "ySplit")?.toFloatOrNull()?.toInt() ?: 0).coerceIn(0, 100)
+                    val cols = (attr(tag, "xSplit")?.toFloatOrNull()?.toInt() ?: 0).coerceIn(0, 100)
+                    if (rows > 0 || cols > 0) put(name, rows to cols)
+                }
+            }
+        } catch (t: Throwable) {
+            BgLog.log("office", "freeze parse failed: ${t.javaClass.simpleName}")
+            emptyMap()
         }
     }
 
@@ -947,13 +1016,27 @@ private fun OfficePartSurface(
             )
         }
 
+        // Freeze panes client-side (v0.9.2): main tile is the unfrozen
+        // area, shifted right/down by the frozen extent; frozen strips
+        // paint over the gap. Origin clamps at the freeze boundary so
+        // scrolling never moves frozen rows/cols.
+        val nativePart = document.parts.getOrNull(part)?.nativeIndex ?: part
+        val freeze = if (isWorkbook) EditBus.freezeFor(nativePart) else (0 to 0)
+        var freezeExtent by remember(document, part) { mutableStateOf(0 to 0) } // twips (W,H)
+        val freezeW = if (freeze.second > 0) freezeExtent.first else 0
+        val freezeH = if (freeze.first > 0) freezeExtent.second else 0
+        var freezeHeaders by remember(document, part) { mutableStateOf<OfficeGridHeaders?>(null) }
+        // Cap frozen shift at half viewport at CURRENT zoom so zooming
+        // in cannot let the strip swallow the sheet.
+        fun freezeShiftX(scale: Float) = minOf(freezeW * scale, viewport.width / 2f)
+        fun freezeShiftY(scale: Float) = minOf(freezeH * scale, viewport.height / 2f)
         fun clampOrigin(origin: Offset, scale: Float): Offset = Offset(
-            origin.x.coerceIn(0f, (documentSize.width - viewport.width / scale).coerceAtLeast(0f)),
-            origin.y.coerceIn(0f, (documentSize.height - viewport.height / scale).coerceAtLeast(0f)),
+            origin.x.coerceIn(freezeW.toFloat(), maxOf(freezeW.toFloat(), documentSize.width - (viewport.width - freezeShiftX(scale)) / scale)),
+            origin.y.coerceIn(freezeH.toFloat(), maxOf(freezeH.toFloat(), documentSize.height - (viewport.height - freezeShiftY(scale)) / scale)),
         )
         fun contentOffset(scale: Float): Offset = Offset(
-            gutter.width + if (isWorkbook) 0f else (viewport.width - documentSize.width * scale).coerceAtLeast(0f) / 2f,
-            gutter.height + if (isWorkbook) 0f else (viewport.height - documentSize.height * scale).coerceAtLeast(0f) / 2f,
+            gutter.width + if (isWorkbook) freezeShiftX(scale) else (viewport.width - documentSize.width * scale).coerceAtLeast(0f) / 2f,
+            gutter.height + if (isWorkbook) freezeShiftY(scale) else (viewport.height - documentSize.height * scale).coerceAtLeast(0f) / 2f,
         )
         fun transform(focus: Offset, pan: Offset, zoomChange: Float) {
             val (zoom, rawOrigin, direction) = viewportState.value
@@ -988,8 +1071,8 @@ private fun OfficePartSurface(
             }
             LaunchedEffect(visiblePage) { onPageVisible(visiblePage) }
         }
-        val visibleWidth = minOf((viewport.width / scale).roundToInt(), documentSize.width).coerceAtLeast(1)
-        val visibleHeight = minOf((viewport.height / scale).roundToInt(), documentSize.height).coerceAtLeast(1)
+        val visibleWidth = minOf(((viewport.width - freezeShiftX(scale)) / scale).roundToInt(), documentSize.width).coerceAtLeast(1)
+        val visibleHeight = minOf(((viewport.height - freezeShiftY(scale)) / scale).roundToInt(), documentSize.height).coerceAtLeast(1)
         val rasterZoom = if (isContinuous) {
             listOf(1f, 1.25f, 1.5f, 2f, 3f, 4f, 5f).first { it >= zoom }
         } else zoom
@@ -1004,6 +1087,26 @@ private fun OfficePartSurface(
             IntSize((visibleWidth * rasterScale).roundToInt().coerceAtLeast(1),
                 (visibleHeight * rasterScale).roundToInt().coerceAtLeast(1)),
         )
+        // Frozen extent in twips from grid header boundaries at the
+        // document origin; fallback estimates if labels do not reach.
+        LaunchedEffect(document, part, freeze) {
+            if (freeze.first <= 0 && freeze.second <= 0) { freezeExtent = 0 to 0; return@LaunchedEffect }
+            val probe = OfficeTile(IntOffset.Zero,
+                IntSize(maxOf(visibleWidth, 1), maxOf(visibleHeight, 1)), IntSize(1, 1))
+            val headers = withContext(OfficeRenderer.dispatcher) { document.gridHeaders(probe) }
+            freezeHeaders = headers
+            fun colName(n: Int): String {
+                var v = n; var out = ""
+                while (v > 0) { v--; out = ('A' + v % 26) + out; v /= 26 }
+                return out
+            }
+            val h = if (freeze.first > 0) headers?.rows?.firstOrNull { it.text == freeze.first.toString() }
+                ?.end?.roundToInt() ?: freeze.first * 300 else 0
+            val w = if (freeze.second > 0) headers?.columns?.firstOrNull { it.text == colName(freeze.second) }
+                ?.end?.roundToInt() ?: freeze.second * 1200 else 0
+            freezeExtent = w to h
+        }
+        var freezeFrames by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
         // Caret blink: phase resets visible on every caret move/edit so
         // typing feedback is never in the off phase; 530ms half-period.
         var caretBlinkOn by remember { mutableStateOf(true) }
@@ -1032,7 +1135,7 @@ private fun OfficePartSurface(
                 }
             }
         }
-        LaunchedEffect(document, part, viewport, EditBus.invalidateTick) {
+        LaunchedEffect(document, part, viewport, EditBus.invalidateTick, freeze, freezeExtent) {
             val tickAtStart = EditBus.invalidateTick
             suspend fun paint(requested: OfficeTile): OfficeFrame {
                 BgLog.log("paint", "request tick=$tickAtStart part=$part origin=${requested.origin} twips=${requested.twips} px=${requested.pixels}")
@@ -1048,15 +1151,43 @@ private fun OfficePartSurface(
                 // XLSX/PPTX: on an edit tick paint the visible tile directly
                 // (no settled gate exists here); old frame stays on screen
                 // until the new one is ready, then swaps atomically.
+                suspend fun paintStrips(it: OfficeTile) {
+                    // Frozen strips: top (origin.x,0), left (0,origin.y),
+                    // corner (0,0). Same raster scale as main tile.
+                    // Painted on edit ticks too, cleared on unfreeze:
+                    // stale/ghost strips are a sev1 (checker 0.9.2).
+                    if (isWorkbook && (freezeW > 0 || freezeH > 0)) {
+                        val rs = if (it.twips.width > 0) it.pixels.width.toFloat() / it.twips.width else 1f
+                        fun strip(ox: Int, oy: Int, tw: Int, th: Int) = OfficeTile(
+                            IntOffset(ox, oy), IntSize(tw.coerceAtLeast(1), th.coerceAtLeast(1)),
+                            IntSize((tw * rs).roundToInt().coerceAtLeast(1),
+                                (th * rs).roundToInt().coerceAtLeast(1)))
+                        // Cap paint to the visible capped shift: deep
+                        // freeze must not allocate a huge bitmap.
+                        val capW = minOf(freezeW, (it.pixels.width / 2 / rs).toInt().coerceAtLeast(1))
+                        val capH = minOf(freezeH, (it.pixels.height / 2 / rs).toInt().coerceAtLeast(1))
+                        val strips = mutableListOf<OfficeFrame>()
+                        if (freezeH > 0) strips += paint(strip(it.origin.x, 0, it.twips.width, capH))
+                        if (freezeW > 0) strips += paint(strip(0, it.origin.y, capW, it.twips.height))
+                        if (freezeW > 0 && freezeH > 0) strips += paint(strip(0, 0, capW, capH))
+                        freezeFrames = strips
+                    } else freezeFrames = emptyList()
+                }
                 var lastPainted: OfficeTile? = null
                 if (tickAtStart > 0) {
                     val visible = latestTile
                     rendered = paint(visible)
+                    paintStrips(visible)
                     lastPainted = visible
                     BgLog.log("paint", "direct visible tick=$tickAtStart swapped")
+                } else if (freezeW <= 0 && freezeH <= 0) {
+                    freezeFrames = emptyList()
                 }
                 snapshotFlow { latestTile }.conflate().collect {
-                    if (it != lastPainted) { rendered = paint(it); lastPainted = it }
+                    if (it != lastPainted) {
+                        rendered = paint(it); lastPainted = it
+                        paintStrips(it)
+                    }
                 }
                 return@LaunchedEffect
             }
@@ -1167,19 +1298,21 @@ private fun OfficePartSurface(
         // pan the origin so the whole cell sits inside with a margin.
         // Restore is not required; mid-edit scrolling never re-pans.
         fun ensureCellVisible(layout: IntRect) {
-            val visW = viewport.width / scale
-            val visH = viewport.height / scale
+            val visW = (viewport.width - freezeShiftX(scale)) / scale
+            val visH = (viewport.height - freezeShiftY(scale)) / scale
             val margin = with(density) { 12.dp.toPx() } / scale
             var nx = origin.x
             var ny = origin.y
-            if (layout.width >= visW || layout.left < origin.x + margin) {
+            val frozenX = freezeW > 0 && layout.left < freezeW
+            val frozenY = freezeH > 0 && layout.top < freezeH
+            if (!frozenX && (layout.width >= visW || layout.left < origin.x + margin)) {
                 nx = layout.left - margin
-            } else if (layout.right > origin.x + visW - margin) {
+            } else if (!frozenX && layout.right > origin.x + visW - margin) {
                 nx = layout.right - visW + margin
             }
-            if (layout.height >= visH || layout.top < origin.y + margin) {
+            if (!frozenY && (layout.height >= visH || layout.top < origin.y + margin)) {
                 ny = layout.top - margin
-            } else if (layout.bottom > origin.y + visH - margin) {
+            } else if (!frozenY && layout.bottom > origin.y + visH - margin) {
                 ny = layout.bottom - visH + margin
             }
             val clamped = clampOrigin(Offset(nx, ny), scale)
@@ -1189,7 +1322,7 @@ private fun OfficePartSurface(
         }
         Canvas(
             Modifier.fillMaxSize()
-                .pointerInput(documentSize, viewport, baseScale) {
+                .pointerInput(documentSize, viewport, baseScale, freeze, freezeExtent) {
                     // Phase A tap handling: single tap fires on release with
                     // no double-tap-timeout wait (instant cell select +
                     // formula sync); double-tap tracked manually. Drags (past touch slop) and multi-touch are
@@ -1234,7 +1367,21 @@ private fun OfficePartSurface(
                         }
                         val sc = baseScale * viewportState.value.zoom
                         val org = clampOrigin(viewportState.value.origin, sc)
-                        val layout = org + (upPos - contentOffset(sc)) / sc
+                        // Tap inside a frozen strip maps to frozen doc
+                        // coords, not the scrolled main area.
+                        val inFreezeTop = freezeH > 0 && upPos.y >= gutter.height &&
+                            upPos.y < gutter.height + freezeShiftY(sc)
+                        val inFreezeLeft = freezeW > 0 && upPos.x >= gutter.width &&
+                            upPos.x < gutter.width + freezeShiftX(sc)
+                        val layout = when {
+                            inFreezeTop || inFreezeLeft -> Offset(
+                                if (inFreezeLeft) (upPos.x - gutter.width) / sc
+                                else org.x + (upPos.x - contentOffset(sc).x) / sc,
+                                if (inFreezeTop) (upPos.y - gutter.height) / sc
+                                else org.y + (upPos.y - contentOffset(sc).y) / sc,
+                            )
+                            else -> org + (upPos - contentOffset(sc)) / sc
+                        }
                         val docPoint = document.layoutToDoc(layout) ?: return@awaitEachGesture
                         when {
                             // Double-tap a cell: surface cell-edit mode
@@ -1261,7 +1408,7 @@ private fun OfficePartSurface(
                         }
                     }
                 }
-                .pointerInput(documentSize, viewport, baseScale) {
+                .pointerInput(documentSize, viewport, baseScale, freeze, freezeExtent) {
                     detectOfficeNavigation(
                         slideAtFit = { format == OfficeFormat.SLIDES && viewportState.value.zoom == 1f },
                         onNavigate = { currentSlideSwipe(it) },
@@ -1303,6 +1450,28 @@ private fun OfficePartSurface(
                     }
                 } else {
                     frame?.let { drawFrame(it) }
+                    // Frozen strips pinned at gutter edge + divider.
+                    for (strip in if (freezeW > 0 || freezeH > 0) freezeFrames else emptyList()) {
+                        val left = if (strip.tile.origin.x == 0) gutter.width.toFloat()
+                            else offset.x
+                        val top = if (strip.tile.origin.y == 0) gutter.height.toFloat()
+                            else offset.y
+                        drawImage(strip.bitmap,
+                            dstOffset = IntOffset(left.roundToInt(), top.roundToInt()),
+                            dstSize = IntSize(
+                                minOf((strip.tile.twips.width * scale).roundToInt(),
+                                    if (strip.tile.origin.x == 0) freezeShiftX(scale).roundToInt() else Int.MAX_VALUE)
+                                    .coerceAtLeast(1),
+                                minOf((strip.tile.twips.height * scale).roundToInt(),
+                                    if (strip.tile.origin.y == 0) freezeShiftY(scale).roundToInt() else Int.MAX_VALUE)
+                                    .coerceAtLeast(1)))
+                    }
+                    if (freezeH > 0) drawLine(colors.divider,
+                        Offset(gutter.width.toFloat(), gutter.height + freezeShiftY(scale)),
+                        Offset(size.width, gutter.height + freezeShiftY(scale)), strokeWidth = 2f)
+                    if (freezeW > 0) drawLine(colors.divider,
+                        Offset(gutter.width + freezeShiftX(scale), gutter.height.toFloat()),
+                        Offset(gutter.width + freezeShiftX(scale), size.height), strokeWidth = 2f)
                 }
             }
             if (EditBus.editing) {
@@ -1313,9 +1482,20 @@ private fun OfficePartSurface(
                 // Visibility is owned by the local blink + known rect, not
                 // the engine CURSOR_VISIBLE signal (latch bug, see EditBus).
                 val offset2 = contentOffset(scale)
+                // Pin per-axis inside frozen extent (checker sev1):
+                // frozen cell stroke/caret sits on its strip, not
+                // scrolled off with the main area.
+                fun pinnedTopLeft(layout: IntRect): Offset = Offset(
+                    if (freezeW > 0 && layout.left < freezeW)
+                        gutter.width + layout.left * scale
+                    else (layout.left - origin.x) * scale + offset2.x,
+                    if (freezeH > 0 && layout.top < freezeH)
+                        gutter.height + layout.top * scale
+                    else (layout.top - origin.y) * scale + offset2.y,
+                )
                 fun overlay(rect: IntRect?, fill: Color?, stroke: Color?) {
                     val layout = rect?.let { document.docToLayout(it) } ?: return
-                    val tl = (Offset(layout.left.toFloat(), layout.top.toFloat()) - origin) * scale + offset2
+                    val tl = pinnedTopLeft(layout)
                     val sz = Size(layout.width * scale, layout.height * scale)
                     if (fill != null) drawRect(fill, topLeft = tl, size = sz)
                     if (stroke != null) drawRect(stroke, topLeft = tl, size = sz,
@@ -1326,7 +1506,7 @@ private fun OfficePartSurface(
                 if (caretBlinkOn) {
                     val layout = EditBus.cursorRect?.let { document.docToLayout(it) }
                     if (layout != null) {
-                        val tl = (Offset(layout.left.toFloat(), layout.top.toFloat()) - origin) * scale + offset2
+                        val tl = pinnedTopLeft(layout)
                         drawRect(
                             CaretBlue,
                             topLeft = tl,
@@ -1338,7 +1518,19 @@ private fun OfficePartSurface(
                     }
                 }
             }
-            if (isWorkbook) drawOfficeGridHeaders(frame?.headers, gutter, scale, origin, headerText, colors.divider)
+            if (isWorkbook) {
+                val mainHeaders = frame?.headers
+                val mergedHeaders = if (mainHeaders != null && freezeHeaders != null &&
+                    (freeze.first > 0 || freeze.second > 0)) OfficeGridHeaders(
+                    (freezeHeaders!!.columns.filter { c ->
+                        c.text.fold(0) { acc, ch -> acc * 26 + (ch - 'A' + 1) } in 1..freeze.second
+                    } + mainHeaders.columns).distinctBy { it.text },
+                    (freezeHeaders!!.rows.filter { r ->
+                        (r.text.toIntOrNull() ?: 0) in 1..freeze.first
+                    } + mainHeaders.rows).distinctBy { it.text },
+                ) else mainHeaders
+                drawOfficeGridHeaders(mergedHeaders, gutter, scale, origin, headerText, colors.divider, freeze, (freezeShiftX(scale) / scale).toInt(), (freezeShiftY(scale) / scale).toInt())
+            }
         }
         if (loading) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             OfficeLoadingIndicator(colors.accent)
@@ -1360,6 +1552,8 @@ private fun OfficePartSurface(
                     viewportPx = IntSize(constraints.maxWidth, constraints.maxHeight),
                     gutter = gutter,
                     zoom = zoom,
+                    freezeW = freezeW,
+                    freezeH = freezeH,
                     onEnsureVisible = { ensureCellVisible(layout) },
                 )
             }
@@ -1383,6 +1577,8 @@ private fun CellOverlayEditor(
     viewportPx: IntSize,
     gutter: IntSize,
     zoom: Float,
+    freezeW: Int = 0,
+    freezeH: Int = 0,
     onEnsureVisible: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -1410,8 +1606,13 @@ private fun CellOverlayEditor(
         }
     }
 
-    val topLeft = (Offset(layout.left.toFloat(), layout.top.toFloat()) - origin) *
-        scale + contentOffset
+    // Pin per-axis inside frozen extent, matching strip draw/tap.
+    val topLeft = Offset(
+        if (freezeW > 0 && layout.left < freezeW) gutter.width + layout.left * scale
+        else (layout.left - origin.x) * scale + contentOffset.x,
+        if (freezeH > 0 && layout.top < freezeH) gutter.height + layout.top * scale
+        else (layout.top - origin.y) * scale + contentOffset.y,
+    )
     val cellWidthPx = layout.width * scale
     val cellHeightPx = layout.height * scale
     val fontSize = (14f * zoom).coerceIn(12f, 20f).sp
@@ -1576,6 +1777,9 @@ private fun DrawScope.drawOfficeGridHeaders(
     origin: Offset,
     text: android.graphics.Paint,
     border: Color,
+    freeze: Pair<Int, Int> = 0 to 0,
+    freezeW: Int = 0,
+    freezeH: Int = 0,
 ) {
     val x = gutter.width.toFloat()
     val y = gutter.height.toFloat()
@@ -1586,8 +1790,12 @@ private fun DrawScope.drawOfficeGridHeaders(
     val baseline = (text.ascent() + text.descent()) / 2f
     clipRect(left = x, bottom = y) {
         for (label in headers.columns) {
-            val start = x + (label.start - origin.x) * scale
-            val end = x + (label.end - origin.x) * scale
+            // Frozen columns pin at the gutter; the rest shift right
+            // by the frozen extent to align with the main tile.
+            val colIndex = label.text.fold(0) { acc, c -> acc * 26 + (c - 'A' + 1) }
+            val pinned = freeze.second > 0 && colIndex in 1..freeze.second
+            val start = x + (if (pinned) label.start else label.start - origin.x + freezeW) * scale
+            val end = x + (if (pinned) label.end else label.end - origin.x + freezeW) * scale
             if (end <= x || start >= size.width) continue
             drawLine(border, Offset(end, 0f), Offset(end, y))
             val center = (start + end) / 2f
@@ -1600,8 +1808,10 @@ private fun DrawScope.drawOfficeGridHeaders(
     }
     clipRect(top = y, right = x) {
         for (label in headers.rows) {
-            val start = y + (label.start - origin.y) * scale
-            val end = y + (label.end - origin.y) * scale
+            val rowIndex = label.text.toIntOrNull() ?: 0
+            val pinned = freeze.first > 0 && rowIndex in 1..freeze.first
+            val start = y + (if (pinned) label.start else label.start - origin.y + freezeH) * scale
+            val end = y + (if (pinned) label.end else label.end - origin.y + freezeH) * scale
             if (end <= y || start >= size.height) continue
             drawLine(border, Offset(0f, end), Offset(x, end))
             val center = (start + end) / 2f
