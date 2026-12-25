@@ -47,14 +47,24 @@ class DocInputView(context: Context) : View(context) {
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
         BgLog.log("ime", "createInputConnection")
-        return DocInputConnection(this)
+        return DocInputConnection(this).also { active = it }
+    }
+
+    private var active: DocInputConnection? = null
+    fun flushComposing(reason: String = "flush") { active?.flushComposing(reason) }
+    override fun onDetachedFromWindow() { flushComposing("detach"); super.onDetachedFromWindow() }
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: android.graphics.Rect?) {
+        if (!gainFocus) flushComposing("focusLoss")
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
     }
 
     private class DocInputConnection(view: View) : BaseInputConnection(view, false) {
         // Gboard composing word, not yet in the document.
         private val composing = StringBuilder()
 
-        private fun flushComposing(reason: String) {
+        fun flushComposing(reason: String) {
+            if (EditBus.packageBusy || !EditBus.docReady) return
+            EditBus.composingText = ""
             if (composing.isEmpty()) return
             val text = composing.toString()
             composing.setLength(0)
@@ -65,7 +75,7 @@ class DocInputView(context: Context) : View(context) {
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
             // Commit replaces any composing buffer; insert immediately.
             val s = text?.toString().orEmpty()
-            composing.setLength(0)
+            composing.setLength(0); EditBus.composingText = "" 
             BgLog.log("ime", "commitText len=${s.length}")
             if (s.isNotEmpty()) EditBus.insertText(s)
             return true
@@ -74,6 +84,7 @@ class DocInputView(context: Context) : View(context) {
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
             composing.setLength(0)
             composing.append(text?.toString().orEmpty())
+            EditBus.composingText = composing.toString()
             BgLog.log("ime", "setComposing len=${composing.length}")
             return true
         }
@@ -93,6 +104,7 @@ class DocInputView(context: Context) : View(context) {
             if (before > 0 && composing.isNotEmpty()) {
                 val drop = minOf(before, composing.length)
                 composing.delete(composing.length - drop, composing.length)
+                EditBus.composingText = composing.toString()
                 before -= drop
             }
             BgLog.log("ime", "deleteSurrounding before=$before after=$after composingLen=${composing.length}")
@@ -113,7 +125,7 @@ class DocInputView(context: Context) : View(context) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DEL -> {
                     if (composing.isNotEmpty()) {
-                        composing.deleteCharAt(composing.length - 1)
+                        composing.deleteCharAt(composing.length - 1); EditBus.composingText = composing.toString()
                         BgLog.log("ime", "key DEL composingLen=${composing.length}")
                     } else {
                         BgLog.log("ime", "key DEL")

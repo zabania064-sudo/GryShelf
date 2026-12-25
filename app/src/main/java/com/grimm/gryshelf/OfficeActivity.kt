@@ -20,6 +20,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -169,12 +170,14 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
                 fun requestClose() {
+                    docInput?.flushComposing("close")
                     // Never close/discard mid write-back: the original
                     // is being truncated+rewritten on a thread.
                     if (EditBus.saving) { msg = "Saving to original file, wait..."; return }
                     if (EditBus.dirty) confirmClose = true else closeOffice()
                 }
                 fun doSave(thenClose: Boolean, packageOp: PackageOp? = null) {
+                    docInput?.flushComposing("save")
                     if (EditBus.saving || EditBus.packageBusy) { msg = "Save already in progress..."; return }
                     if (!EditBus.docReady) { msg = "Document still opening..."; return }
                     if (packageOp != null) {
@@ -399,13 +402,13 @@ class OfficeActivity : ComponentActivity() {
                 }
                 BackHandler {
                     when {
-                        present -> { present = false; chromeVisible = true; chromeTick++ }
+                        present -> { present = false; requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; chromeVisible = true; chromeTick++ }
                         EditBus.cellEditActive -> EditBus.cancelCellEdit()
                         else -> requestClose()
                     }
                 }
                 Box(Modifier.fillMaxSize().background(T.bg)) {
-                Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
                     if (chromeVisible || EditBus.editing) Row(
                         Modifier.padding(vertical = 6.dp),
                         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -445,6 +448,7 @@ class OfficeActivity : ComponentActivity() {
                                 }
                             },
                             onSave = { doSave(false) },
+                            onDone = { docInput?.flushComposing("done"); chromeVisible = true; chromeTick++ },
                             onCopy = {
                                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 if (EditBus.cellEditActive) {
@@ -492,6 +496,7 @@ class OfficeActivity : ComponentActivity() {
                                 catch (t: Throwable) { msg = "No image picker available" }
                             },
                             onPresent = {
+                                requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                 EditBus.cancelCellEdit()
                                 EditBus.editing = false; formatOpen = false
                                 chromeVisible = false; present = true
@@ -503,6 +508,9 @@ class OfficeActivity : ComponentActivity() {
                     if ((msg.isNotBlank() || EditBus.status.isNotBlank()) && (chromeVisible || EditBus.editing))
                         Txt(msg.ifBlank { EditBus.status }, 12, T.text2)
                     Box(Modifier.weight(1f).fillMaxWidth()) {
+                    if (EditBus.composingText.isNotBlank()) Box(Modifier.align(androidx.compose.ui.Alignment.TopStart).padding(8.dp).background(T.s1).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                        Txt(EditBus.composingText + "▏", 16, Paper, bold = true)
+                    }
                     androidx.compose.runtime.key(reloadTick) {
                     OfficePreview(
                         file = file,
@@ -600,7 +608,7 @@ class OfficeActivity : ComponentActivity() {
                         Txt("${EditBus.partIndex + 1} / ${EditBus.partCount}", 13, Paper, bold = true)
                         Spacer(Modifier.width(16.dp))
                         DialogIconAction(GIcon.Close, "Exit present", tint = Paper) {
-                            present = false; chromeVisible = true; chromeTick++
+                            present = false; requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; chromeVisible = true; chromeTick++
                         }
                     }
                 }
@@ -676,11 +684,11 @@ class OfficeActivity : ComponentActivity() {
     @Composable
     private fun EditToolbar(isSheet: Boolean, formatOpen: Boolean = false,
                             onToggleFormat: () -> Unit = {},
-                            onKeyboard: () -> Unit, onSave: () -> Unit,
+                            onKeyboard: () -> Unit, onSave: () -> Unit, onDone: () -> Unit = {},
                             onCopy: () -> Unit, onPaste: () -> Unit) {
         val st = EditBus.states
         Hairline()
-        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().background(T.bg), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         Row(Modifier.weight(1f)
             .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -706,8 +714,9 @@ class OfficeActivity : ComponentActivity() {
             ToolIcon(GIcon.Backspace, "Backspace") { EditBus.key(EditBus.KEY_BACKSPACE, 0) }
             ToolIcon(GIcon.Enter, "Enter") { EditBus.key(EditBus.KEY_RETURN, 0) }
         }
+        Spacer(Modifier.width(8.dp))
         IconAction(GIcon.Check, "Done", tint = T.accent) {
-            EditBus.cancelCellEdit(); EditBus.editing = false
+            onDone(); EditBus.cancelCellEdit(); EditBus.editing = false
         }
         }
     }

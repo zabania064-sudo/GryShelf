@@ -216,8 +216,17 @@ internal object OfficeRenderer {
                     all.filterNot { it.name in hidden }.also { check(it.isNotEmpty()) }
                 }
             }
-            val wordPages = if (format == OfficeFormat.WORD) readWordPages(opened.getPartPageRectangles())
+            var wordPages = if (format == OfficeFormat.WORD) readWordPages(opened.getPartPageRectangles())
                 else emptyList()
+            if (format == OfficeFormat.WORD && wordPages.isEmpty()) {
+                // Blank/new docs can yield no page rects; synthesize one
+                // page from document size instead of a permanently blank
+                // surface with docReady=true.
+                val w = opened.getDocumentWidth().coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
+                val h = opened.getDocumentHeight().coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
+                BgLog.log("office", "word pages empty, synthesized ${w}x$h")
+                wordPages = listOf(IntRect(IntOffset.Zero, IntSize(w, h)))
+            }
             return OfficeDocument(opened, directory, parts, wordPages, isPdf, hidden, engineTotal, allNames).also {
                 EditBus.document = it; EditBus.format = format
                 // Honor the file's own freeze panes client-side (tile
@@ -244,12 +253,13 @@ internal object OfficeRenderer {
         if (result.isNullOrBlank()) return emptyList()
         val pages = result.split(';')
         if (pages.size > 10_000) return emptyList()
-        return pages.map { rectangle ->
+        return pages.mapNotNull { rectangle ->
+            if (rectangle.isBlank()) return@mapNotNull null
             val fields = rectangle.split(',').mapNotNull { it.trim().toIntOrNull() }
-            if (fields.size != 4) return emptyList()
+            if (fields.size != 4) return@mapNotNull null
             val (left, top, width, height) = fields
             if (left < 0 || top < 0 || width <= 0 || height <= 0 ||
-                left > Int.MAX_VALUE - width || top > Int.MAX_VALUE - height) return emptyList()
+                left > Int.MAX_VALUE - width || top > Int.MAX_VALUE - height) return@mapNotNull null
             IntRect(IntOffset(left, top), IntSize(width, height))
         }
     }
@@ -807,7 +817,7 @@ fun OfficePreview(
         },
     )
     Column(modifier.background(colors.surface)) {
-        key(loaded, partSafe, partsVersion) {
+        key(loaded, if (format == OfficeFormat.SLIDES) 0 else partSafe, partsVersion) {
             OfficePartSurface(
                 loaded, format, partSafe, viewportState, { page = it }, { goTo(partSafe + it) }, colors,
                 Modifier.weight(1f).fillMaxWidth(),
@@ -1052,7 +1062,7 @@ private fun OfficePartSurface(
     colors: OfficePreviewColors,
     modifier: Modifier,
 ) {
-    var extent by remember(document, part) { mutableStateOf<IntSize?>(null) }
+    var extent by remember(document, if (format == OfficeFormat.SLIDES) 0 else part) { mutableStateOf<IntSize?>(null) }
     LaunchedEffect(document, part, EditBus.layoutTick) {
         extent = withContext(OfficeRenderer.dispatcher) { document.measure(part) }
     }
@@ -1146,10 +1156,21 @@ private fun OfficePartSurface(
         } else zoom
         val rasterScale = minOf(
             baseScale * rasterZoom,
-            2560f / maxOf(visibleWidth, visibleHeight),
-            sqrt(3_000_000f / (visibleWidth.toFloat() * visibleHeight)),
+            2560f / maxOf(visibleWidth, visibleHeight) / if (isWorkbook) 2f else 1f,
+            sqrt(3_000_000f / (visibleWidth.toFloat() * visibleHeight)) / if (isWorkbook) 2f else 1f,
         )
-        val tile = OfficeTile(
+        val tile = if (isWorkbook) {
+            // Paint margin: tile covers 50% beyond viewport each side so
+            // scrolling does not expose blank white while paint runs.
+            val mx = visibleWidth / 2; val my = visibleHeight / 2
+            val ox = (origin.x.roundToInt() - mx).coerceAtLeast(freezeW)
+            val oy = (origin.y.roundToInt() - my).coerceAtLeast(freezeH)
+            val tw = minOf(visibleWidth + mx + (origin.x.roundToInt() - ox), documentSize.width - ox).coerceAtLeast(1)
+            val th = minOf(visibleHeight + my + (origin.y.roundToInt() - oy), documentSize.height - oy).coerceAtLeast(1)
+            OfficeTile(IntOffset(ox, oy), IntSize(tw, th),
+                IntSize((tw * rasterScale).roundToInt().coerceAtLeast(1),
+                    (th * rasterScale).roundToInt().coerceAtLeast(1)))
+        } else OfficeTile(
             IntOffset(origin.x.roundToInt(), origin.y.roundToInt()),
             IntSize(visibleWidth, visibleHeight),
             IntSize((visibleWidth * rasterScale).roundToInt().coerceAtLeast(1),
@@ -1186,7 +1207,7 @@ private fun OfficePartSurface(
                 caretBlinkOn = !caretBlinkOn
             }
         }
-        var rendered by remember(viewport) { mutableStateOf<OfficeFrame?>(null) }
+        var rendered by remember(document) { mutableStateOf<OfficeFrame?>(null) }
         var sharpFrames by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
         var previews by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
         var settledTile by remember(viewport) { mutableStateOf<OfficeTile?>(null) }
@@ -1219,7 +1240,7 @@ private fun OfficePartSurface(
                 // XLSX/PPTX: on an edit tick paint the visible tile directly
                 // (no settled gate exists here); old frame stays on screen
                 // until the new one is ready, then swaps atomically.
-                suspend fun paintStrips(it: OfficeTile) {
+                suspend fun paintStrips(it: OfficeTile, visOrigin: IntOffset = it.origin) {
                     // Frozen strips: top (origin.x,0), left (0,origin.y),
                     // corner (0,0). Same raster scale as main tile.
                     // Painted on edit ticks too, cleared on unfreeze:
@@ -1232,11 +1253,11 @@ private fun OfficePartSurface(
                                 (th * rs).roundToInt().coerceAtLeast(1)))
                         // Cap paint to the visible capped shift: deep
                         // freeze must not allocate a huge bitmap.
-                        val capW = minOf(freezeW, (it.pixels.width / 2 / rs).toInt().coerceAtLeast(1))
-                        val capH = minOf(freezeH, (it.pixels.height / 2 / rs).toInt().coerceAtLeast(1))
+                        val capW = minOf(freezeW, (it.pixels.width / 4 / rs).toInt().coerceAtLeast(1))
+                        val capH = minOf(freezeH, (it.pixels.height / 4 / rs).toInt().coerceAtLeast(1))
                         val strips = mutableListOf<OfficeFrame>()
-                        if (freezeH > 0) strips += paint(strip(it.origin.x, 0, it.twips.width, capH))
-                        if (freezeW > 0) strips += paint(strip(0, it.origin.y, capW, it.twips.height))
+                        if (freezeH > 0) strips += paint(strip(visOrigin.x, 0, it.twips.width, capH))
+                        if (freezeW > 0) strips += paint(strip(0, visOrigin.y, capW, it.twips.height))
                         if (freezeW > 0 && freezeH > 0) strips += paint(strip(0, 0, capW, capH))
                         freezeFrames = strips
                     } else freezeFrames = emptyList()
@@ -1245,16 +1266,22 @@ private fun OfficePartSurface(
                 if (tickAtStart > 0) {
                     val visible = latestTile
                     rendered = paint(visible)
-                    paintStrips(visible)
+                    paintStrips(visible, IntOffset(origin.x.roundToInt(), origin.y.roundToInt()))
                     lastPainted = visible
                     BgLog.log("paint", "direct visible tick=$tickAtStart swapped")
                 } else if (freezeW <= 0 && freezeH <= 0) {
                     freezeFrames = emptyList()
                 }
                 snapshotFlow { latestTile }.conflate().collect {
-                    if (it != lastPainted) {
+                    val covered = lastPainted?.let { lp ->
+                        val mx = it.twips.width / 4; val my = it.twips.height / 4
+                        lp.area.left <= it.area.left + mx && lp.area.top <= it.area.top + my &&
+                        lp.area.right >= it.area.right - mx && lp.area.bottom >= it.area.bottom - my &&
+                        lp.rasterScale >= it.rasterScale * 0.99f
+                    } == true
+                    if (it != lastPainted && !covered) {
                         rendered = paint(it); lastPainted = it
-                        paintStrips(it)
+                        paintStrips(it, IntOffset(origin.x.roundToInt(), origin.y.roundToInt()))
                     }
                 }
                 return@LaunchedEffect
@@ -1391,7 +1418,7 @@ private fun OfficePartSurface(
         }
         Canvas(
             Modifier.fillMaxSize()
-                .pointerInput(documentSize, viewport, baseScale, freeze, freezeExtent) {
+                .pointerInput(documentSize, viewport, baseScale, freeze, freezeExtent, part) {
                     // Phase A tap handling: single tap fires on release with
                     // no double-tap-timeout wait (instant cell select +
                     // formula sync); double-tap tracked manually. Drags (past touch slop) and multi-touch are
@@ -1499,7 +1526,7 @@ private fun OfficePartSurface(
                         }
                     }
                 }
-                .pointerInput(documentSize, viewport, baseScale, freeze, freezeExtent) {
+                .pointerInput(documentSize, viewport, baseScale, freeze, freezeExtent, part) {
                     detectOfficeNavigation(
                         slideAtFit = { format == OfficeFormat.SLIDES && viewportState.value.zoom == 1f },
                         onNavigate = { currentSlideSwipe(it) },
@@ -1635,18 +1662,23 @@ private fun OfficePartSurface(
         if (isWorkbook && EditBus.editing && EditBus.cellEditActive) {
             val layout = EditBus.cellRect?.let { document.docToLayout(it) }
             if (layout != null) {
+              val vpPx = IntSize(constraints.maxWidth, constraints.maxHeight)
+              Box(Modifier.fillMaxSize().padding(start = with(density){gutter.width.toDp()}, top = with(density){gutter.height.toDp()}).clipToBounds()) {
+                Box(Modifier.offset(x = with(density){(-gutter.width).toDp()}, y = with(density){(-gutter.height).toDp()})) {
                 CellOverlayEditor(
                     layout = layout,
                     scale = scale,
                     origin = origin,
                     contentOffset = contentOffset(scale),
-                    viewportPx = IntSize(constraints.maxWidth, constraints.maxHeight),
+                    viewportPx = vpPx,
                     gutter = gutter,
                     zoom = zoom,
                     freezeW = freezeW,
                     freezeH = freezeH,
                     onEnsureVisible = { ensureCellVisible(layout) },
                 )
+                }
+              }
             }
         }
     }
@@ -1710,8 +1742,7 @@ private fun CellOverlayEditor(
     val textStyle = TextStyle(color = Color(0xFF1A1A1A), fontSize = fontSize)
     val minHeightPx = with(density) { 36.dp.toPx() }
     val heightPx = maxOf(cellHeightPx, minHeightPx)
-        .coerceAtMost((viewportPx.height - gutter.height).toFloat()
-            .coerceAtLeast(minHeightPx))
+        .coerceAtMost((viewportPx.height - topLeft.y).coerceAtLeast(minHeightPx))
     val widthPx = if (pending) {
         maxOf(cellWidthPx, minHeightPx)
     } else {

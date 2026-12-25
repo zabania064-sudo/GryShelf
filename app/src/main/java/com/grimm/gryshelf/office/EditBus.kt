@@ -39,6 +39,7 @@ object EditBus {
     // destroyed by the reload.
     var packageBusy by mutableStateOf(false)
     var status by mutableStateOf("")
+    var composingText by mutableStateOf("")
     // toolbar state from CALLBACK_STATE_CHANGED (.uno:Bold=true etc)
     var states by mutableStateOf<Map<String, Boolean>>(emptyMap())
     var cellFormula by mutableStateOf("")
