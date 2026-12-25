@@ -14,6 +14,8 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -92,6 +94,72 @@ class OfficeActivity : ComponentActivity() {
                 var docInput by remember { mutableStateOf<DocInputView?>(null) }
                 var imeFocused by remember { mutableStateOf(false) }
                 var formatOpen by remember { mutableStateOf(false) }
+                var present by remember { mutableStateOf(false) }
+                var pendingExport by remember { mutableStateOf<Pair<File, String>?>(null) }
+                // Export destination via SAF: for content:// originals
+                // the working file lives in cache, so writing beside it
+                // hid the export where the user could never find it.
+                val exportLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.CreateDocument("*/*")) { uri ->
+                    val pending = pendingExport; pendingExport = null
+                    if (uri == null || pending == null) {
+                        if (pending != null) msg = "Export cancelled"
+                    } else {
+                        msg = "Exporting..."
+                        Thread {
+                            val ok = try {
+                                contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                                    pending.first.inputStream().use { it.copyTo(out) }
+                                } ?: throw IllegalStateException("no output stream")
+                                true
+                            } catch (t: Throwable) { ErrLog.add("office-export", t); false }
+                            runOnUiThread {
+                                msg = if (ok) "Exported ${pending.second}"
+                                      else "Export failed: destination not writable"
+                            }
+                        }.start()
+                    }
+                }
+                val imageLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.OpenDocument()) { uri ->
+                    if (uri != null) {
+                        msg = "Inserting image..."
+                        Thread {
+                            val placed = try {
+                                val mime = contentResolver.getType(uri) ?: "image/png"
+                                val ext = when {
+                                    mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
+                                    mime.contains("gif") -> "gif"
+                                    mime.contains("webp") -> "webp"
+                                    mime.contains("bmp") -> "bmp"
+                                    else -> "png"
+                                }
+                                val dest = File(cacheDir, "insert-image.$ext")
+                                var total = 0L
+                                contentResolver.openInputStream(uri)?.use { input ->
+                                    dest.outputStream().use { out ->
+                                        val buf = ByteArray(64 * 1024)
+                                        while (true) {
+                                            val n = input.read(buf); if (n < 0) break
+                                            total += n
+                                            check(total <= 12L * 1024 * 1024) { "image over 12MB cap" }
+                                            out.write(buf, 0, n)
+                                        }
+                                    }
+                                } ?: throw IllegalStateException("no input stream")
+                                dest
+                            } catch (t: Throwable) { ErrLog.add("insert-image", t); null }
+                            runOnUiThread {
+                                if (placed == null) msg = "Insert image failed (unreadable or over 12MB)"
+                                else {
+                                    EditBus.uno(".uno:InsertGraphic",
+                                        insertGraphicArgs(placed.toURI().toString()))
+                                    msg = "Image inserted. Save to keep it."
+                                }
+                            }
+                        }.start()
+                    }
+                }
                 var wordCountText by remember { mutableStateOf<String?>(null) }
                 LaunchedEffect(chromeVisible, chromeTick, EditBus.editing) {
                     if (chromeVisible && !EditBus.editing) {
@@ -174,28 +242,39 @@ class OfficeActivity : ComponentActivity() {
                         }
                     }
                 }
-                fun doExportPdf() {
+                fun doExport(formatExt: String) {
                     if (EditBus.saving) { msg = "Save in progress, wait..."; return }
-                    // Export a PDF copy beside the original; the working
-                    // document and its dirty state are untouched.
+                    // Export a copy; the working document and its dirty
+                    // state are untouched. Destination: beside a real
+                    // file, or a SAF picker for content:// originals
+                    // (cache copies are invisible to the user).
                     EditBus.commitCellEdit()
-                    val temp = File(cacheDir, "export.pdf")
-                    EditBus.saveTo(temp, "pdf") { ok, err ->
+                    val temp = File(cacheDir, "export.$formatExt")
+                    EditBus.saveTo(temp, formatExt) { ok, err ->
                         if (!ok) { msg = err.ifBlank { "Export failed" }; return@saveTo }
-                        try {
-                            val base = file.nameWithoutExtension
-                            var dest = File(file.parentFile, "$base.pdf")
+                        val base = file.nameWithoutExtension
+                        val srcUri = docUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                        if (srcUri != null && srcUri.scheme != "file") {
+                            pendingExport = temp to "$base.$formatExt"
+                            try { exportLauncher.launch("$base.$formatExt") }
+                            catch (t: Throwable) {
+                                pendingExport = null
+                                msg = "Export failed: no destination picker available"
+                            }
+                        } else try {
+                            var dest = File(file.parentFile, "$base.$formatExt")
                             var n = 1
-                            while (dest.exists()) { dest = File(file.parentFile, "$base-$n.pdf"); n++ }
+                            while (dest.exists()) { dest = File(file.parentFile, "$base-$n.$formatExt"); n++ }
                             temp.copyTo(dest)
-                            check(dest.length() > 0) { "empty PDF" }
+                            check(dest.length() > 0) { "empty export" }
                             msg = "Exported ${dest.name}"
-                            BgLog.log(this@OfficeActivity, "edit", "export pdf ok")
+                            BgLog.log(this@OfficeActivity, "edit", "export $formatExt ok")
                         } catch (t: Throwable) {
                             msg = "Export failed: ${t.message}"
                         }
                     }
                 }
+                fun doExportPdf() = doExport("pdf")
                 // Command-input focus: the DocInputView exists only while
                 // editing; request focus after composition/layout, retry
                 // until granted, then show the IME against that view.
@@ -249,7 +328,11 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
                 BackHandler {
-                    if (EditBus.cellEditActive) EditBus.cancelCellEdit() else requestClose()
+                    when {
+                        present -> { present = false; chromeVisible = true; chromeTick++ }
+                        EditBus.cellEditActive -> EditBus.cancelCellEdit()
+                        else -> requestClose()
+                    }
                 }
                 Box(Modifier.fillMaxSize().background(T.bg)) {
                 Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -293,23 +376,56 @@ class OfficeActivity : ComponentActivity() {
                             },
                             onSave = { doSave(false) },
                             onCopy = {
-                                EditBus.copySelection { s ->
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                if (EditBus.cellEditActive) {
+                                    // Copy the live draft, not the stale
+                                    // engine cell behind it.
+                                    val draft = EditBus.cellDraftMirror
+                                    if (draft.isNotEmpty()) {
+                                        cm.setPrimaryClip(ClipData.newPlainText("GryShelf", draft))
+                                        msg = "Copied"
+                                    } else msg = "Nothing to copy"
+                                } else EditBus.copySelection { s ->
                                     if (s.isNotEmpty()) {
-                                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         cm.setPrimaryClip(ClipData.newPlainText("GryShelf", s))
                                         msg = "Copied"
-                                    }
+                                    } else msg = "Nothing selected to copy"
                                 }
                             },
                             onPaste = {
                                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 val s = cm.primaryClip?.takeIf { it.itemCount > 0 }
                                     ?.getItemAt(0)?.coerceToText(this@OfficeActivity)?.toString().orEmpty()
-                                if (s.isNotEmpty()) EditBus.pasteClipboard(s) else msg = "Clipboard empty"
+                                when {
+                                    s.isEmpty() -> msg = "Clipboard empty"
+                                    EditBus.cellEditActive -> {
+                                        // Paste into the draft at the caret;
+                                        // engine paste would bypass it.
+                                        val cur = EditBus.cellDraftValue
+                                        val at = cur.selection.start.coerceIn(0, cur.text.length)
+                                        val next = cur.text.substring(0, at) + s +
+                                            cur.text.substring(cur.selection.end.coerceIn(at, cur.text.length))
+                                        EditBus.updateCellDraft(
+                                            androidx.compose.ui.text.input.TextFieldValue(
+                                                next, androidx.compose.ui.text.TextRange(at + s.length)))
+                                        msg = "Pasted into cell"
+                                    }
+                                    else -> EditBus.pasteClipboard(s)
+                                }
                             },
                         )
-                        if (formatOpen) FormatPanel(ext,
+                        if (formatOpen) FormatPanel(ext, file,
                             onExportPdf = { doExportPdf() },
+                            onExportPng = { doExport("png") },
+                            onInsertImage = {
+                                try { imageLauncher.launch(arrayOf("image/*")) }
+                                catch (t: Throwable) { msg = "No image picker available" }
+                            },
+                            onPresent = {
+                                EditBus.cancelCellEdit()
+                                EditBus.editing = false; formatOpen = false
+                                chromeVisible = false; present = true
+                            },
                             onWordCount = { EditBus.wordCount { wordCountText = it } })
                         if (ext == "xlsx") FormulaBar()
                     }
@@ -331,8 +447,21 @@ class OfficeActivity : ComponentActivity() {
                                 val pos = if (nav.count > 0) "${nav.index}/${nav.count}" else "${nav.index}"
                                 try { File(filesDir, "office-progress.txt").writeText(docUri + "\n" + pos) } catch (_: Throwable) {}
                             }
-                            if (chromeVisible || EditBus.editing) Column {
+                            if ((chromeVisible || EditBus.editing) && !present) Column {
                                 Hairline()
+                                // Sheet tabs (xlsx): visible index tabs
+                                // aligned with EditBus part mirrors; tap
+                                // goes through nav.goTo like prev/next.
+                                if (ext == "xlsx" && EditBus.partNames.size > 1) Row(
+                                    Modifier.fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                    EditBus.partNames.forEachIndexed { i, name ->
+                                        ToolBtn(name.ifBlank { "Sheet ${i + 1}" },
+                                            "Sheet ${name.ifBlank { (i + 1).toString() }}",
+                                            active = i == nav.index) { chromeTick++; nav.goTo(i) }
+                                    }
+                                }
                                 Row(Modifier.fillMaxWidth(),
                                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                                     IconAction(GIcon.Back, "Prev", caption = false,
@@ -377,6 +506,25 @@ class OfficeActivity : ComponentActivity() {
                     contentAlignment = androidx.compose.ui.Alignment.Center) {
                     Box(Modifier.width(36.dp).height(4.dp)
                         .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
+                }
+                if (present) Box(Modifier.fillMaxSize()) {
+                    Row(Modifier.fillMaxSize()) {
+                        Box(Modifier.weight(1f).fillMaxHeight()
+                            .clickable { EditBus.presentAdvance(-1) }
+                            .semantics { role = Role.Button; contentDescription = "Previous slide" })
+                        Box(Modifier.weight(2f).fillMaxHeight()
+                            .clickable { EditBus.presentAdvance(1) }
+                            .semantics { role = Role.Button; contentDescription = "Next slide" })
+                    }
+                    Row(Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
+                        .padding(12.dp),
+                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Txt("${EditBus.partIndex + 1} / ${EditBus.partCount}", 13, Paper, bold = true)
+                        Spacer(Modifier.width(16.dp))
+                        DialogIconAction(GIcon.Close, "Exit present", tint = Paper) {
+                            present = false; chromeVisible = true; chromeTick++
+                        }
+                    }
                 }
                 wordCountText?.let { text ->
                     DialogueWindow("Word count", text,
@@ -552,7 +700,23 @@ class OfficeActivity : ComponentActivity() {
     )
 
     @Composable
-    private fun FormatPanel(ext: String, onExportPdf: () -> Unit,
+    private fun PanelTextField(value: String, label: String, onChange: (String) -> Unit) {
+        Column {
+            Txt(label, 11, Dim, bold = true)
+            BasicTextField(value, onChange,
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 10.dp)
+                    .semantics { contentDescription = label },
+                textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                cursorBrush = SolidColor(T.accent), singleLine = true)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+        }
+    }
+
+    @Composable
+    private fun FormatPanel(ext: String, file: File, onExportPdf: () -> Unit,
+                            onExportPng: () -> Unit = {},
+                            onInsertImage: () -> Unit = {},
+                            onPresent: () -> Unit = {},
                             onWordCount: () -> Unit) {
         val st = EditBus.states
         // Sheet dialog targets captured at open: name, engine index,
@@ -561,6 +725,10 @@ class OfficeActivity : ComponentActivity() {
         var renameSheet by remember { mutableStateOf<Triple<String, Int, Int>?>(null) }
         var confirmDeleteSheet by remember { mutableStateOf<Triple<String, Int, Int>?>(null) }
         var confirmDeleteSlide by remember { mutableStateOf(false) }
+        var findOpen by remember { mutableStateOf(false) }
+        var tableOpen by remember { mutableStateOf(false) }
+        var pageSetupOpen by remember { mutableStateOf(false) }
+        var namesOpen by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxWidth().heightIn(max = 264.dp)
             .verticalScroll(rememberScrollState())) {
             if (ext == "docx") {
@@ -643,7 +811,33 @@ class OfficeActivity : ComponentActivity() {
                     ToolBtn("Page break", "Insert page break") {
                         EditBus.uno(".uno:InsertPageBreak")
                     }
+                    ToolBtn("Image", "Insert image") { onInsertImage() }
+                    ToolBtn("Table", "Insert table") { tableOpen = true }
                     ToolBtn("Words", "Word count") { onWordCount() }
+                }
+                PanelRow("Find") {
+                    ToolBtn("Find / Replace", "Find and replace") { findOpen = true }
+                    ToolBtn("Spellcheck", "Toggle spellcheck squiggles",
+                        st[".uno:SpellOnline"] == true) {
+                        EditBus.uno(".uno:SpellOnline", mutatingOverride = false)
+                    }
+                }
+                PanelRow("Page") {
+                    ToolBtn("Header", "Insert or edit header") {
+                        EditBus.uno(".uno:InsertPageHeader")
+                    }
+                    ToolBtn("Footer", "Insert or edit footer") {
+                        EditBus.uno(".uno:InsertPageFooter")
+                    }
+                    ToolBtn("Page number", "Insert page number field") {
+                        EditBus.uno(".uno:InsertPageNumberField")
+                    }
+                    ToolBtn("Page count", "Insert page count field") {
+                        EditBus.uno(".uno:InsertPageCountField")
+                    }
+                    ToolBtn("Paper / margins", "Paper size and margins") {
+                        pageSetupOpen = true
+                    }
                 }
             }
             if (ext == "xlsx") {
@@ -690,10 +884,13 @@ class OfficeActivity : ComponentActivity() {
                             EditBus.setFreeze(nativePart, 0, 0)
                             EditBus.structuralUno(".uno:FreezePanes")
                         } else {
-                            val addr = EditBus.cellAddress
-                            val colLetters = addr.takeWhile { it.isLetter() }
-                            val rowNum = addr.dropWhile { it.isLetter() }
-                                .takeWhile { it.isDigit() }.toIntOrNull() ?: 1
+                            // Address may arrive as A1, $A$1, or
+                            // Sheet1.A1 depending on engine callback;
+                            // parse the trailing cell reference only.
+                            val ref = Regex("""\$?([A-Za-z]{1,3})\$?([0-9]+)$""")
+                                .find(EditBus.cellAddress.trim())
+                            val colLetters = ref?.groupValues?.get(1) ?: "A"
+                            val rowNum = ref?.groupValues?.get(2)?.toIntOrNull() ?: 1
                             val colNum = colLetters.fold(0) { acc, c ->
                                 acc * 26 + (c.uppercaseChar() - 'A' + 1) }
                             var rows = (rowNum - 1).coerceAtLeast(0)
@@ -778,6 +975,64 @@ class OfficeActivity : ComponentActivity() {
                             EditBus.partIndex)
                     }
                 }
+                PanelRow("Number") {
+                    ToolBtn("Currency", "Currency format") {
+                        EditBus.uno(".uno:NumberFormatCurrency")
+                    }
+                    ToolBtn("%", "Percent format") {
+                        EditBus.uno(".uno:NumberFormatPercent")
+                    }
+                    ToolBtn("Date", "Date format") {
+                        EditBus.uno(".uno:NumberFormatDate")
+                    }
+                    ToolBtn("Decimal", "Decimal format") {
+                        EditBus.uno(".uno:NumberFormatDecimal")
+                    }
+                    ToolBtn("1,000", "Thousands format") {
+                        EditBus.uno(".uno:NumberFormatThousands")
+                    }
+                    ToolBtn("General", "General number format") {
+                        EditBus.uno(".uno:NumberFormatStandard")
+                    }
+                    ToolBtn("+0.0", "More decimals") {
+                        EditBus.uno(".uno:NumberFormatIncDecimals")
+                    }
+                    ToolBtn("-0.0", "Fewer decimals") {
+                        EditBus.uno(".uno:NumberFormatDecDecimals")
+                    }
+                }
+                PanelRow("Data") {
+                    ToolBtn("Select range", "Select a cell range by two taps",
+                        EditBus.rangeSelectArmed) {
+                        EditBus.rangeSelectArmed = !EditBus.rangeSelectArmed
+                        EditBus.rangeAnchorSet = false
+                        EditBus.status = if (EditBus.rangeSelectArmed)
+                            "Tap the first corner cell of the range"
+                        else "Range selection cancelled"
+                    }
+                    ToolBtn("Sort A-Z", "Sort ascending") {
+                        EditBus.structuralUno(".uno:SortAscending")
+                    }
+                    ToolBtn("Sort Z-A", "Sort descending") {
+                        EditBus.structuralUno(".uno:SortDescending")
+                    }
+                    ToolBtn("Filter", "Toggle auto filter") {
+                        EditBus.structuralUno(".uno:DataFilterAutoFilter")
+                    }
+                    ToolBtn("Clear filter", "Remove filter") {
+                        EditBus.structuralUno(".uno:DataFilterRemoveFilter")
+                    }
+                    ToolBtn("Find / Replace", "Find and replace") { findOpen = true }
+                }
+                PanelRow("Insert") {
+                    ToolBtn("Image", "Insert image") { onInsertImage() }
+                    ToolBtn("Chart", "Insert chart") {
+                        EditBus.uno(".uno:DrawChart")
+                    }
+                    ToolBtn("Named ranges", "Named ranges in this workbook") {
+                        namesOpen = true
+                    }
+                }
             }
             if (ext == "pptx") {
                 PanelRow("Mark") {
@@ -797,9 +1052,31 @@ class OfficeActivity : ComponentActivity() {
                         st[".uno:JustifyPara"] == true) {
                         EditBus.uno(".uno:JustifyPara")
                     }
-                    ToolBtn("1.0", "Line spacing 1") { EditBus.uno(".uno:SpacePara1") }
-                    ToolBtn("1.5", "Line spacing 1.5") { EditBus.uno(".uno:SpacePara15") }
-                    ToolBtn("2.0", "Line spacing 2") { EditBus.uno(".uno:SpacePara2") }
+                    // Impress ignores Writer SpacePara* commands;
+                    // proportional LineSpacing is its dispatch form.
+                    for ((label, pct) in listOf("1.0" to 100, "1.15" to 115,
+                            "1.5" to 150, "2.0" to 200)) {
+                        ToolBtn(label, "Line spacing $label") {
+                            EditBus.uno(".uno:LineSpacing",
+                                "{\"LineSpacing.Mode\":{\"type\":\"short\",\"value\":0}," +
+                                "\"LineSpacing.Height\":{\"type\":\"short\",\"value\":$pct}}")
+                        }
+                    }
+                }
+                PanelRow("Insert") {
+                    ToolBtn("Image", "Insert image") { onInsertImage() }
+                    ToolBtn("Table", "Insert table") { tableOpen = true }
+                    ToolBtn("Chart", "Insert chart") {
+                        EditBus.uno(".uno:DrawChart")
+                    }
+                    ToolBtn("Find / Replace", "Find and replace") { findOpen = true }
+                }
+                PanelRow("Show") {
+                    ToolBtn("Present", "Present slides fullscreen") { onPresent() }
+                    ToolBtn(if (EditBus.notesMode) "Slides" else "Notes",
+                        "Toggle speaker notes view", EditBus.notesMode) {
+                        EditBus.applyNotesMode(!EditBus.notesMode)
+                    }
                 }
                 PanelRow("Slide") {
                     ToolBtn("Add slide", "Add slide") {
@@ -817,6 +1094,139 @@ class OfficeActivity : ComponentActivity() {
             }
             PanelRow("File") {
                 ToolBtn("Export PDF", "Export as PDF") { onExportPdf() }
+                ToolBtn("Export PNG", "Export as PNG image") { onExportPng() }
+            }
+        }
+
+        if (findOpen) {
+            var findText by remember { mutableStateOf("") }
+            var replaceText by remember { mutableStateOf("") }
+            var matchCase by remember { mutableStateOf(false) }
+            var wholeWords by remember { mutableStateOf(false) }
+            DialogueWindow("Find and replace", onDismiss = { findOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                PanelTextField(findText, "Find") { findText = it }
+                Spacer(Modifier.height(8.dp))
+                PanelTextField(replaceText, "Replace with") { replaceText = it }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ToolBtn("Match case", "Match case", matchCase) { matchCase = !matchCase }
+                    ToolBtn("Whole words", "Whole words", wholeWords) { wholeWords = !wholeWords }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Close") { findOpen = false }
+                    DialogIconAction(GIcon.Search, "Find next", tint = T.accent, bold = true) {
+                        if (findText.isNotEmpty()) EditBus.uno(".uno:ExecuteSearch",
+                            searchArgs(findText, replaceText, 0, matchCase, wholeWords),
+                            mutatingOverride = false)
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Check, "Replace") {
+                        if (findText.isNotEmpty()) EditBus.uno(".uno:ExecuteSearch",
+                            searchArgs(findText, replaceText, 2, matchCase, wholeWords),
+                            mutatingOverride = true)
+                    }
+                    DialogIconAction(GIcon.Check, "Replace all", tint = T.accent, bold = true) {
+                        if (findText.isNotEmpty()) EditBus.uno(".uno:ExecuteSearch",
+                            searchArgs(findText, replaceText, 3, matchCase, wholeWords),
+                            mutatingOverride = true)
+                    }
+                }
+            }
+        }
+        if (tableOpen) {
+            var cols by remember { mutableIntStateOf(3) }
+            var rows by remember { mutableIntStateOf(3) }
+            DialogueWindow("Insert table", onDismiss = { tableOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Txt("Columns", 14, T.text, modifier = Modifier.weight(1f))
+                    ToolBtn("-", "Fewer columns") { cols = (cols - 1).coerceAtLeast(1) }
+                    Txt("$cols", 15, T.text, bold = true)
+                    ToolBtn("+", "More columns") { cols = (cols + 1).coerceAtMost(12) }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Txt("Rows", 14, T.text, modifier = Modifier.weight(1f))
+                    ToolBtn("-", "Fewer rows") { rows = (rows - 1).coerceAtLeast(1) }
+                    Txt("$rows", 15, T.text, bold = true)
+                    ToolBtn("+", "More rows") { rows = (rows + 1).coerceAtMost(30) }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { tableOpen = false }
+                    DialogIconAction(GIcon.Check, "Insert", tint = T.accent, bold = true) {
+                        tableOpen = false
+                        EditBus.uno(".uno:InsertTable", insertTableArgs(cols, rows))
+                    }
+                }
+            }
+        }
+        if (pageSetupOpen) {
+            var paper by remember { mutableIntStateOf(0) }
+            var margin by remember { mutableIntStateOf(25) }
+            DialogueWindow("Paper and margins",
+                "Applies to the current page style. Save to keep it.",
+                onDismiss = { pageSetupOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PAPER_PRESETS.forEachIndexed { i, preset ->
+                        ToolBtn(preset.first, "Paper ${preset.first}", paper == i) { paper = i }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Txt("Margin (mm)", 14, T.text, modifier = Modifier.weight(1f))
+                    ToolBtn("-", "Smaller margin") { margin = (margin - 5).coerceAtLeast(5) }
+                    Txt("$margin", 15, T.text, bold = true)
+                    ToolBtn("+", "Larger margin") { margin = (margin + 5).coerceAtMost(50) }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { pageSetupOpen = false }
+                    DialogIconAction(GIcon.Check, "Apply", tint = T.accent, bold = true) {
+                        pageSetupOpen = false
+                        val preset = PAPER_PRESETS[paper]
+                        EditBus.uno(".uno:PageDialog",
+                            pageSetupArgs(preset.second, preset.third, margin))
+                    }
+                }
+            }
+        }
+        if (namesOpen) {
+            val names = remember(file, EditBus.dirty) { readNamedRanges(file) }
+            DialogueWindow("Named ranges",
+                if (names.isEmpty()) "No named ranges in this workbook file. " +
+                    "Ranges created this session appear after saving."
+                else "Tap a name to use it in the current cell formula.",
+                onDismiss = { namesOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Column(Modifier.heightIn(max = 300.dp)
+                    .verticalScroll(rememberScrollState())) {
+                    for (nr in names) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .clickable {
+                                namesOpen = false
+                                if (!EditBus.cellEditActive) EditBus.beginCellEdit()
+                                val cur = EditBus.cellDraftValue
+                                val base = if (cur.text.isBlank()) "=" else cur.text
+                                val next = base + nr.name
+                                EditBus.updateCellDraft(
+                                    androidx.compose.ui.text.input.TextFieldValue(
+                                        next, androidx.compose.ui.text.TextRange(next.length)))
+                            }
+                            .padding(vertical = 10.dp)
+                            .semantics { role = Role.Button
+                                contentDescription = "Use named range ${nr.name}" }) {
+                            Column {
+                                Txt(nr.name, 14, T.text, bold = true)
+                                Txt(nr.refersTo, 12, T.text2, maxLines = 1)
+                            }
+                        }
+                        Hairline()
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Close") { namesOpen = false }
+                }
             }
         }
         renameSheet?.let { (current, engineIndex, visibleIndex) ->
@@ -937,6 +1347,26 @@ class OfficeActivity : ComponentActivity() {
             if ((EditBus.cellEditCancelTick > 0 || EditBus.cellEditCommitTick > 0) &&
                 !EditBus.cellEditActive) {
                 focusManager.clearFocus()
+            }
+        }
+        // Function autocomplete: chips over the formula bar while a
+        // function name is being typed; tap inserts NAME( at caret.
+        val suggestions = if (EditBus.cellEditActive && !EditBus.cellEditPendingSync)
+            functionSuggestions(EditBus.cellDraftValue.text,
+                EditBus.cellDraftValue.selection.start) else emptyList()
+        if (suggestions.isNotEmpty()) Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            for (fn in suggestions) {
+                ToolBtn(fn.name, "${fn.syntax} - ${fn.hint}") {
+                    val cur = EditBus.cellDraftValue
+                    val (next, caret) = insertFunction(
+                        cur.text, cur.selection.start, fn.name)
+                    EditBus.updateCellDraft(
+                        androidx.compose.ui.text.input.TextFieldValue(
+                            next, androidx.compose.ui.text.TextRange(caret)))
+                }
             }
         }
         Row(Modifier.fillMaxWidth(),

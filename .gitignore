@@ -4,3 +4,5 @@ libs/
 *.apk
 build-*.log
 rust-core/target/
+fixtures/stress/
+*.idsig

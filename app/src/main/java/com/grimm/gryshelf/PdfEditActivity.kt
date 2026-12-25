@@ -19,6 +19,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,6 +63,11 @@ import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationTextMarkup
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDCheckBox
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationLine
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationSquareCircle
+import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
+import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
+import com.tom_roush.pdfbox.text.TextPosition
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -75,6 +82,53 @@ private sealed class Pending {
     // Added text stamp (content stream), not editing existing text.
     data class Text(override val page: Int, val x: Float, val y: Float,
                     val text: String, val size: Float) : Pending()
+    // Shape annotation: kind rect|circle|line|arrow; a/b are corners
+    // (line/arrow) or opposite corners (rect/circle), page points y-up.
+    data class Shape(override val page: Int, val kind: String,
+                     val a: Offset, val b: Offset) : Pending()
+    // Text-snapped highlight: one quad rect per matched line segment.
+    data class SnappedHighlight(override val page: Int,
+                                val quads: List<PDRectangle>) : Pending()
+}
+
+// Existing annotation identity for edit/delete: index alone is not
+// trusted at save time; subtype+rect+contents must still match or
+// the change is skipped and reported, never applied to a neighbor.
+private data class AnnotRef(val page: Int, val index: Int, val subtype: String,
+                            val rectKey: String, val contents: String)
+private fun rectKey(r: PDRectangle?): String =
+    if (r == null) "" else "${r.lowerLeftX},${r.lowerLeftY},${r.width},${r.height}"
+
+// Text positions grouped into lines (y tolerance), sorted reading order.
+private class PositionStripper : PDFTextStripper() {
+    val positions = mutableListOf<TextPosition>()
+    override fun processTextPosition(text: TextPosition) { positions += text }
+}
+private fun pageTextLines(doc: PDDocument, pageIndex: Int): List<List<TextPosition>> {
+    val stripper = PositionStripper().apply {
+        sortByPosition = true
+        startPage = pageIndex + 1
+        endPage = pageIndex + 1
+    }
+    stripper.getText(doc)
+    val lines = mutableListOf<MutableList<TextPosition>>()
+    for (pos in stripper.positions.sortedWith(compareBy({ it.yDirAdj }, { it.xDirAdj }))) {
+        val line = lines.lastOrNull()
+        if (line != null && kotlin.math.abs(line.first().yDirAdj - pos.yDirAdj) <=
+            maxOf(2f, pos.heightDir * 0.6f)) line += pos
+        else lines += mutableListOf(pos)
+    }
+    return lines.map { it.sortedBy { p -> p.xDirAdj } }
+}
+// TextPosition coords are top-left origin; convert a run to a
+// bottom-left PDRectangle for annotation quad points.
+private fun runRect(run: List<TextPosition>, pageHeight: Float): PDRectangle {
+    val left = run.minOf { it.xDirAdj }
+    val right = run.maxOf { it.xDirAdj + it.widthDirAdj }
+    val top = run.minOf { it.yDirAdj - it.heightDir }
+    val bottom = run.maxOf { it.yDirAdj }
+    return PDRectangle(left, pageHeight - bottom,
+        (right - left).coerceAtLeast(1f), (bottom - top).coerceAtLeast(1f))
 }
 
 // Helvetica stamp text is WinAnsi-encoded. One sanitizer feeds the
@@ -146,7 +200,20 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<Int>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
-    val dirty = pending.isNotEmpty() || fieldValues.isNotEmpty()
+    var shapeKind by remember { mutableStateOf("rect") }
+    var shapeDraft by remember { mutableStateOf<Pair<Offset, Offset>?>(null) }
+    var zoom by remember { mutableStateOf(1f) }
+    var outline by remember { mutableStateOf<List<Pair<String, Int>>>(emptyList()) }
+    var annots by remember { mutableStateOf<List<AnnotRef>>(emptyList()) }
+    var annotDeletes by remember { mutableStateOf<Set<AnnotRef>>(emptySet()) }
+    var annotEdits by remember { mutableStateOf<Map<AnnotRef, String>>(emptyMap()) }
+    var annotEditTarget by remember { mutableStateOf<AnnotRef?>(null) }
+    var annotEditText by remember { mutableStateOf("") }
+    // Flatten alone is a change: it used to require a field edit too,
+    // so toggling flatten and saving silently did nothing.
+    val dirty = pending.isNotEmpty() || fieldValues.isNotEmpty() ||
+        annotDeletes.isNotEmpty() || annotEdits.isNotEmpty() ||
+        (flatten && fields.isNotEmpty())
 
     fun toPdf(o: Offset): Offset {
         val sx = pagePts.width / boxSize.width.coerceAtLeast(1)
@@ -159,14 +226,19 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         return Offset(o.x * sx, boxSize.height - o.y * sy)
     }
 
-    LaunchedEffect(file, page, reloadTick) {
+    LaunchedEffect(file, page, reloadTick, zoom) {
         val r = withContext(Dispatchers.IO) {
             try {
                 val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                 val renderer = PdfRenderer(fd)
                 count = renderer.pageCount
                 val p = renderer.openPage(page.coerceIn(0, (renderer.pageCount - 1).coerceAtLeast(0)))
-                val w = 1080; val h = (w.toFloat() * p.height / p.width).toInt().coerceAtMost(3200)
+                // Proportional cap: clamping height alone distorted
+                // tall/rotated pages. Zoom raises render resolution,
+                // capped for low-end memory.
+                var w = (1080 * zoom).toInt().coerceAtMost(2160)
+                var h = (w.toFloat() * p.height / p.width).toInt().coerceAtLeast(1)
+                if (h > 3600) { w = (w.toFloat() * 3600 / h).toInt().coerceAtLeast(1); h = 3600 }
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 bmp.eraseColor(android.graphics.Color.WHITE)
                 p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -191,6 +263,43 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         }
     }
 
+    LaunchedEffect(file, reloadTick) {
+        outline = withContext(Dispatchers.IO) {
+            try {
+                PDDocument.load(file).use { doc ->
+                    val out = mutableListOf<Pair<String, Int>>()
+                    fun walk(item: com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem?,
+                             depth: Int) {
+                        var cur = item
+                        while (cur != null && out.size < 300) {
+                            val destPage = try { cur.findDestinationPage(doc) }
+                                catch (t: Throwable) { null }
+                            val idx = if (destPage != null) doc.pages.indexOf(destPage) else -1
+                            out += ("  ".repeat(depth) + (cur.title ?: "Untitled")) to idx
+                            walk(cur.firstChild, depth + 1)
+                            cur = cur.nextSibling
+                        }
+                    }
+                    walk(doc.documentCatalog.documentOutline?.firstChild, 0)
+                    out
+                }
+            } catch (t: Throwable) { emptyList() }
+        }
+    }
+    LaunchedEffect(file, page, reloadTick) {
+        annots = withContext(Dispatchers.IO) {
+            try {
+                PDDocument.load(file).use { doc ->
+                    if (page !in 0 until doc.numberOfPages) emptyList()
+                    else doc.getPage(page).annotations.mapIndexed { i, a ->
+                        AnnotRef(page, i, a.subtype ?: "Annot",
+                            rectKey(a.rectangle), a.contents ?: "")
+                    }.filter { it.subtype != "Widget" }.take(200)
+                }
+            } catch (t: Throwable) { emptyList() }
+        }
+    }
+
     fun save(thenClose: Boolean) {
         if (saving) return
         if (searching) { msg = "Wait for the search to finish, then save."; return }
@@ -200,6 +309,8 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         val pendingSnapshot = pending
         val fieldSnapshot = fieldValues
         val flattenSnapshot = flatten
+        val deleteSnapshot = annotDeletes
+        val editSnapshot = annotEdits
         saving = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -248,6 +359,55 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                         cs.drawImage(img, item.x, item.y - h, w, h)
                                     }
                                 }
+                                is Pending.Shape -> {
+                                    val color = PDColor(floatArrayOf(0.85f, 0.2f, 0.2f), PDDeviceRGB.INSTANCE)
+                                    when (item.kind) {
+                                        "line", "arrow" -> {
+                                            val a = PDAnnotationLine()
+                                            a.rectangle = PDRectangle(
+                                                minOf(item.a.x, item.b.x), minOf(item.a.y, item.b.y),
+                                                kotlin.math.abs(item.b.x - item.a.x).coerceAtLeast(1f),
+                                                kotlin.math.abs(item.b.y - item.a.y).coerceAtLeast(1f))
+                                            a.setLine(floatArrayOf(item.a.x, item.a.y, item.b.x, item.b.y))
+                                            if (item.kind == "arrow") {
+                                                a.setEndPointEndingStyle(PDAnnotationLine.LE_OPEN_ARROW)
+                                            }
+                                            a.color = color
+                                            a.constructAppearances(doc)
+                                            pg.annotations = pg.annotations + a
+                                        }
+                                        else -> {
+                                            val a = PDAnnotationSquareCircle(
+                                                if (item.kind == "circle")
+                                                    PDAnnotationSquareCircle.SUB_TYPE_CIRCLE
+                                                else PDAnnotationSquareCircle.SUB_TYPE_SQUARE)
+                                            a.rectangle = PDRectangle(
+                                                minOf(item.a.x, item.b.x), minOf(item.a.y, item.b.y),
+                                                kotlin.math.abs(item.b.x - item.a.x).coerceAtLeast(2f),
+                                                kotlin.math.abs(item.b.y - item.a.y).coerceAtLeast(2f))
+                                            a.color = color
+                                            a.constructAppearances(doc)
+                                            pg.annotations = pg.annotations + a
+                                        }
+                                    }
+                                }
+                                is Pending.SnappedHighlight -> {
+                                    val a = PDAnnotationTextMarkup(PDAnnotationTextMarkup.SUB_TYPE_HIGHLIGHT)
+                                    val quads = item.quads
+                                    if (quads.isNotEmpty()) {
+                                        a.rectangle = PDRectangle(
+                                            quads.minOf { it.lowerLeftX }, quads.minOf { it.lowerLeftY },
+                                            quads.maxOf { it.upperRightX } - quads.minOf { it.lowerLeftX },
+                                            quads.maxOf { it.upperRightY } - quads.minOf { it.lowerLeftY })
+                                        a.setQuadPoints(quads.flatMap { r ->
+                                            listOf(r.lowerLeftX, r.upperRightY, r.upperRightX, r.upperRightY,
+                                                r.lowerLeftX, r.lowerLeftY, r.upperRightX, r.lowerLeftY)
+                                        }.toFloatArray())
+                                        a.color = PDColor(floatArrayOf(1f, 0.85f, 0.3f), PDDeviceRGB.INSTANCE)
+                                        a.constructAppearances(doc)
+                                        pg.annotations = pg.annotations + a
+                                    }
+                                }
                                 is Pending.Text -> {
                                     val clean = winAnsiStampText(item.text)
                                     PDPageContentStream(doc, pg, PDPageContentStream.AppendMode.APPEND, true).use { cs ->
@@ -265,12 +425,50 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                 }
                             }
                         }
+                        // Existing annotation edits/deletes, identity
+                        // checked; a mismatch skips that one change.
+                        var annotSkipped = 0
+                        val byPage = (deleteSnapshot.map { it.page } +
+                            editSnapshot.keys.map { it.page }).toSet()
+                        for (pgIndex in byPage) {
+                            if (pgIndex !in 0 until doc.numberOfPages) continue
+                            val pg = doc.getPage(pgIndex)
+                            val current = pg.annotations.toMutableList()
+                            for ((ref, newText) in editSnapshot.filterKeys { it.page == pgIndex }) {
+                                val target = current.getOrNull(ref.index)
+                                if (target != null && (target.subtype ?: "Annot") == ref.subtype &&
+                                    rectKey(target.rectangle) == ref.rectKey) {
+                                    target.contents = newText
+                                } else annotSkipped++
+                            }
+                            val toDelete = deleteSnapshot.filter { it.page == pgIndex }
+                                .sortedByDescending { it.index }
+                            for (ref in toDelete) {
+                                val target = current.getOrNull(ref.index)
+                                if (target != null && (target.subtype ?: "Annot") == ref.subtype &&
+                                    rectKey(target.rectangle) == ref.rectKey &&
+                                    (target.contents ?: "") == ref.contents) {
+                                    current.removeAt(ref.index)
+                                } else annotSkipped++
+                            }
+                            pg.annotations = current
+                        }
+                        if (annotSkipped > 0) {
+                            // Surfaced after save via msg suffix below.
+                            System.setProperty("gryshelf.annotSkipped", annotSkipped.toString())
+                        }
                         val form = doc.documentCatalog.acroForm
-                        if (form != null && fieldSnapshot.isNotEmpty()) {
+                        if (form != null && (fieldSnapshot.isNotEmpty() || flattenSnapshot)) {
+                            var fieldSkipped = 0
                             for ((name, value) in fieldSnapshot) {
-                                val f = form.getField(name) ?: continue
-                                if (f is PDCheckBox) { if (value == "true") f.check() else f.unCheck() }
-                                else f.setValue(value)
+                                try {
+                                    val f = form.getField(name) ?: continue
+                                    if (f is PDCheckBox) { if (value == "true") f.check() else f.unCheck() }
+                                    else f.setValue(value)
+                                } catch (t: Throwable) { fieldSkipped++ }
+                            }
+                            if (fieldSkipped > 0) {
+                                System.setProperty("gryshelf.fieldSkipped", fieldSkipped.toString())
                             }
                             if (flattenSnapshot) form.flatten()
                         }
@@ -283,10 +481,26 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     "Saved into PDF (original kept once as ${file.name}.bak)"
                 } catch (t: Throwable) { "Save failed: ${t.message}" }
             }
-            saving = false; msg = result
+            saving = false
+            val skippedNotes = listOfNotNull(
+                System.getProperty("gryshelf.annotSkipped")?.let {
+                    System.clearProperty("gryshelf.annotSkipped")
+                    "$it annotation change(s) skipped (changed on disk)" },
+                System.getProperty("gryshelf.fieldSkipped")?.let {
+                    System.clearProperty("gryshelf.fieldSkipped")
+                    "$it form field(s) could not be set" },
+            )
+            msg = result + if (skippedNotes.isEmpty()) ""
+                  else " (" + skippedNotes.joinToString("; ") + ")"
             if (result.startsWith("Saved")) {
-                pending = pending - pendingSnapshot.toSet()
+                // Snapshot is a prefix (append-only); drop by count so
+                // duplicate identical marks are not both cleared.
+                pending = pending.drop(pendingSnapshot.size)
                 fieldValues = fieldValues.filter { (k, v) -> fieldSnapshot[k] != v }
+                annotDeletes = annotDeletes - deleteSnapshot
+                annotEdits = annotEdits.filterKeys { it !in editSnapshot }
+                if (flattenSnapshot) flatten = false
+                reloadTick++
                 if (thenClose) onClose()
             }
         }
@@ -375,7 +589,9 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     check(temp.length() > 0) { "empty output" }
                     // Recheck before replacing the file: new unsaved
                     // marks or a page change during the op abort it.
-                    if (pending.isNotEmpty() || fieldValues.isNotEmpty() || page != opPage) {
+                    if (pending.isNotEmpty() || fieldValues.isNotEmpty() ||
+                        annotDeletes.isNotEmpty() || annotEdits.isNotEmpty() ||
+                        (flatten && fields.isNotEmpty()) || page != opPage) {
                         temp.delete()
                         return@withContext Triple(
                             "Page change cancelled: the document changed while it ran. " +
@@ -396,6 +612,140 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 searchResults = emptyList()
                 if (page == opPage && outcome.second >= 0) page = outcome.second
                 reloadTick++
+            }
+        }
+    }
+
+    fun compressCopy() {
+        if (saving || searching) return
+        if (dirty) { msg = "Save your marks first, then compress."; return }
+        saving = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val base = file.nameWithoutExtension
+                    var dest = File(file.parentFile, "$base-compressed.pdf")
+                    var n = 1
+                    while (dest.exists()) { dest = File(file.parentFile, "$base-compressed-$n.pdf"); n++ }
+                    var downscaled = 0
+                    PDDocument.load(file).use { doc ->
+                        if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
+                        for (pg in doc.pages) {
+                            val res = pg.resources ?: continue
+                            for (name in res.xObjectNames.toList()) {
+                                try {
+                                    val xo = res.getXObject(name)
+                                    if (xo is PDImageXObject && maxOf(xo.width, xo.height) > 1600) {
+                                        val bmp = xo.image
+                                        val scale = 1600f / maxOf(bmp.width, bmp.height)
+                                        val small = Bitmap.createScaledBitmap(bmp,
+                                            (bmp.width * scale).toInt().coerceAtLeast(1),
+                                            (bmp.height * scale).toInt().coerceAtLeast(1), true)
+                                        res.put(name, JPEGFactory.createFromImage(doc, small, 0.72f))
+                                        downscaled++
+                                    }
+                                } catch (t: Throwable) { /* keep original image */ }
+                            }
+                        }
+                        doc.save(dest)
+                    }
+                    val before = file.length(); val after = dest.length()
+                    if (after <= 0 || after >= before) {
+                        dest.delete()
+                        "Already optimized: compressed copy was not smaller " +
+                            "(${before / 1024} KB), nothing kept."
+                    } else {
+                        "Compressed copy ${dest.name}: ${before / 1024} KB to " +
+                            "${after / 1024} KB" +
+                            if (downscaled > 0) " ($downscaled image(s) downscaled)" else ""
+                    }
+                } catch (t: Throwable) { "Compress failed: ${t.message}" }
+            }
+            saving = false; msg = result
+        }
+    }
+
+    fun highlightAllMatches() {
+        val query = searchQuery.trim()
+        if (query.isEmpty() || searching || saving) return
+        searching = true
+        scope.launch {
+            val found = withContext(Dispatchers.IO) {
+                try {
+                    PDDocument.load(file).use { doc ->
+                        if (doc.isEncrypted) return@use emptyList<Pending>()
+                        val out = mutableListOf<Pending>()
+                        for (i in 0 until minOf(doc.numberOfPages, 200)) {
+                            val pageHeight = doc.getPage(i).mediaBox.height
+                            val quads = mutableListOf<PDRectangle>()
+                            for (line in pageTextLines(doc, i)) {
+                                val text = line.joinToString("") { it.unicode }
+                                var from = 0
+                                while (true) {
+                                    val at = text.indexOf(query, from, ignoreCase = true)
+                                    if (at < 0) break
+                                    // Map char offset to positions
+                                    // (a position may hold >1 char).
+                                    var acc = 0; var startPos = -1; var endPos = -1
+                                    line.forEachIndexed { pi, pos ->
+                                        val len = pos.unicode.length.coerceAtLeast(1)
+                                        if (startPos < 0 && at < acc + len) startPos = pi
+                                        if (at + query.length <= acc + len && endPos < 0) endPos = pi
+                                        acc += len
+                                    }
+                                    if (startPos >= 0 && endPos >= startPos) {
+                                        quads += runRect(line.subList(startPos, endPos + 1), pageHeight)
+                                    }
+                                    from = at + query.length
+                                    if (quads.size >= 200) break
+                                }
+                                if (quads.size >= 200) break
+                            }
+                            if (quads.isNotEmpty()) out += Pending.SnappedHighlight(i, quads)
+                        }
+                        out
+                    }
+                } catch (t: Throwable) { emptyList() }
+            }
+            searching = false
+            if (found.isEmpty()) msg = "No text matches to highlight (scanned pages have no text)"
+            else {
+                pending = pending + found
+                msg = "Highlighted matches on ${found.size} page(s). Save to write them in."
+            }
+        }
+    }
+
+    // Snap a dragged highlight rect to the words it covers.
+    fun snapHighlight(pageIndex: Int, rect: PDRectangle) {
+        scope.launch {
+            val quads = withContext(Dispatchers.IO) {
+                try {
+                    PDDocument.load(file).use { doc ->
+                        if (pageIndex !in 0 until doc.numberOfPages) return@use emptyList()
+                        val pageHeight = doc.getPage(pageIndex).mediaBox.height
+                        // Rect is bottom-left origin; text lines are
+                        // top-left. Convert the band.
+                        val topBand = pageHeight - rect.upperRightY
+                        val bottomBand = pageHeight - rect.lowerLeftY
+                        pageTextLines(doc, pageIndex).mapNotNull { line ->
+                            val covered = line.filter { pos ->
+                                val cx = pos.xDirAdj + pos.widthDirAdj / 2f
+                                val cy = pos.yDirAdj - pos.heightDir / 2f
+                                cx in rect.lowerLeftX..rect.upperRightX &&
+                                    cy in topBand..bottomBand
+                            }
+                            if (covered.isEmpty()) null else runRect(covered, pageHeight)
+                        }
+                    }
+                } catch (t: Throwable) { emptyList() }
+            }
+            if (quads.isEmpty()) {
+                pending = pending + Pending.Highlight(pageIndex, rect)
+                msg = "No text under that area; plain highlight placed."
+            } else {
+                pending = pending + Pending.SnappedHighlight(pageIndex, quads)
+                msg = "Highlight snapped to text. Save to write it in."
             }
         }
     }
@@ -443,8 +793,10 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 for ((m, icon) in listOf("Note" to GIcon.Note, "Ink" to GIcon.Ink,
-                        "Highlight" to GIcon.Highlight, "Sign" to GIcon.Sign, "Form" to GIcon.Form,
-                        "Text" to GIcon.Text, "Pages" to GIcon.Grid, "Search" to GIcon.Search)) {
+                        "Highlight" to GIcon.Highlight, "Shape" to GIcon.Square,
+                        "Sign" to GIcon.Sign, "Form" to GIcon.Form,
+                        "Text" to GIcon.Text, "Annots" to GIcon.List,
+                        "Pages" to GIcon.Grid, "Search" to GIcon.Search)) {
                     IconAction(icon, m, selected = mode == m, selectable = true) { if (!saving) mode = m }
                 }
             }
@@ -452,6 +804,13 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 if (pending.isNotEmpty()) IconAction(GIcon.Undo, "Undo") { if (!saving) pending = pending.dropLast(1) }
                 Spacer(Modifier.weight(1f))
+                IconAction(GIcon.ZoomOut, "Zoom out", caption = false, enabled = zoom > 1f) {
+                    zoom = when { zoom > 2f -> 2f; zoom > 1.5f -> 1.5f; else -> 1f }
+                }
+                Txt("${(zoom * 100).toInt()}%", 12, Dim, maxLines = 1)
+                IconAction(GIcon.ZoomIn, "Zoom in", caption = false, enabled = zoom < 3f) {
+                    zoom = when { zoom < 1.5f -> 1.5f; zoom < 2f -> 2f; else -> 3f }
+                }
                 IconAction(GIcon.Back, "Prev", caption = false, enabled = page > 0 && !saving) { if (!saving && page > 0) page-- }
                 Txt("${page + 1}/$count", 12, Dim, maxLines = 1)
                 IconAction(GIcon.Chevron, "Next", caption = false, enabled = page + 1 < count && !saving) { if (!saving && page + 1 < count) page++ }
@@ -506,6 +865,59 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         if (count > 1) confirmDeletePage = true
                         else msg = "Cannot delete the only page"
                     }
+                    DialogIconAction(GIcon.Doc, "Compress copy (smaller PDF)") { compressCopy() }
+                    Spacer(Modifier.height(12.dp))
+                    Txt("Pages", 13, T.text2, bold = true)
+                    Spacer(Modifier.height(6.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items((0 until count).toList()) { i ->
+                            var thumb by remember(i, reloadTick) { mutableStateOf<Bitmap?>(null) }
+                            LaunchedEffect(i, reloadTick) {
+                                thumb = withContext(Dispatchers.IO) {
+                                    try {
+                                        val fd = ParcelFileDescriptor.open(
+                                            file, ParcelFileDescriptor.MODE_READ_ONLY)
+                                        val renderer = PdfRenderer(fd)
+                                        val pg = renderer.openPage(i)
+                                        val w = 144
+                                        val h = (w.toFloat() * pg.height / pg.width)
+                                            .toInt().coerceIn(1, 400)
+                                        val bmp = Bitmap.createBitmap(
+                                            w, h, Bitmap.Config.ARGB_8888)
+                                        bmp.eraseColor(android.graphics.Color.WHITE)
+                                        pg.render(bmp, null, null,
+                                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                        pg.close(); renderer.close(); fd.close()
+                                        bmp
+                                    } catch (t: Throwable) { null }
+                                }
+                            }
+                            Column(
+                                Modifier.clickable { if (!saving) page = i }
+                                    .semantics { contentDescription = "Go to page ${i + 1}" },
+                                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                                val t = thumb
+                                if (t != null) Image(t.asImageBitmap(), "Page ${i + 1}",
+                                    Modifier.width(72.dp)
+                                        .border(if (i == page) 2.dp else 1.dp,
+                                            if (i == page) T.accent else T.outlineStrong),
+                                    contentScale = ContentScale.FillWidth)
+                                else Box(Modifier.width(72.dp).height(96.dp).background(T.s2))
+                                Txt("${i + 1}", 11, if (i == page) T.accent else Dim)
+                            }
+                        }
+                    }
+                    if (outline.isNotEmpty()) {
+                        Spacer(Modifier.height(12.dp))
+                        Txt("Outline", 13, T.text2, bold = true)
+                        Spacer(Modifier.height(6.dp))
+                        for ((label, idx) in outline) {
+                            DialogIconAction(GIcon.Doc,
+                                label + if (idx >= 0) "  (p.${idx + 1})" else "") {
+                                if (!saving && idx >= 0) { page = idx; mode = "Note" }
+                            }
+                        }
+                    }
                 }
             } else if (mode == "Search") {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -525,6 +937,8 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     DialogIconAction(GIcon.Search,
                         if (searching) "Searching..." else "Find",
                         tint = T.accent, bold = true) { runSearch() }
+                    DialogIconAction(GIcon.Highlight,
+                        "Highlight all matches (snapped to text)") { highlightAllMatches() }
                     Spacer(Modifier.height(8.dp))
                     for (hit in searchResults) {
                         DialogIconAction(GIcon.Doc, "Page ${hit + 1}") {
@@ -532,10 +946,59 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         }
                     }
                 }
+            } else if (mode == "Annots") {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    Txt("Annotations on page ${page + 1}. Edits and deletes " +
+                        "apply on Save and are identity-checked.", 13, T.text2)
+                    Spacer(Modifier.height(10.dp))
+                    if (annots.isEmpty()) Txt("No annotations on this page.", 14, Dim)
+                    for (ref in annots) {
+                        val queuedDelete = ref in annotDeletes
+                        val edited = annotEdits[ref]
+                        Txt("${ref.subtype}" +
+                            (if (queuedDelete) "  (delete queued)" else "") +
+                            (if (edited != null) "  (edited)" else ""), 13, T.text, bold = true)
+                        val shown = edited ?: ref.contents
+                        if (shown.isNotBlank()) Txt(shown, 13, T.text2)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            DialogIconAction(GIcon.Pencil, "Edit text") {
+                                if (!saving && !queuedDelete) {
+                                    annotEditTarget = ref
+                                    annotEditText = edited ?: ref.contents
+                                }
+                            }
+                            DialogIconAction(GIcon.Trash,
+                                if (queuedDelete) "Undo delete" else "Delete",
+                                tint = T.danger) {
+                                if (!saving) annotDeletes =
+                                    if (queuedDelete) annotDeletes - ref
+                                    else annotDeletes + ref
+                            }
+                        }
+                        Hairline()
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
             } else {
-                Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                if (mode == "Shape") Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for ((kind, label) in listOf("rect" to "Rectangle", "circle" to "Circle",
+                            "line" to "Line", "arrow" to "Arrow")) {
+                        DialogIconAction(GIcon.Square, label,
+                            tint = if (shapeKind == kind) T.accent else T.text,
+                            bold = shapeKind == kind) { shapeKind = kind }
+                    }
+                    Txt("Drag on the page", 12, Dim)
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .horizontalScroll(rememberScrollState())) {
                     val bmp = bitmap
-                    if (bmp != null) Box(Modifier.fillMaxWidth().onSizeChanged { boxSize = it }) {
+                    val screenW = androidx.compose.ui.platform.LocalConfiguration.current
+                        .screenWidthDp.dp
+                    if (bmp != null) Box(Modifier.width(screenW * zoom - 16.dp)
+                        .onSizeChanged { boxSize = it }) {
                         Image(bmp.asImageBitmap(), "PDF page ${page + 1}",
                             Modifier.fillMaxWidth(), contentScale = ContentScale.FillWidth)
                         Canvas(Modifier.matchParentSize()
@@ -563,10 +1026,12 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                         if (saving) return@detectDragGestures
                                         if (mode == "Ink") inkDraft = listOf(toPdf(o))
                                         if (mode == "Highlight") hlDraft = toPdf(o) to toPdf(o)
+                                        if (mode == "Shape") shapeDraft = toPdf(o) to toPdf(o)
                                     },
                                     onDrag = { change, _ ->
                                         if (mode == "Ink") inkDraft = inkDraft + toPdf(change.position)
                                         if (mode == "Highlight") hlDraft = hlDraft?.copy(second = toPdf(change.position))
+                                        if (mode == "Shape") shapeDraft = shapeDraft?.copy(second = toPdf(change.position))
                                     },
                                     onDragEnd = {
                                         if (mode == "Ink" && inkDraft.size > 1) {
@@ -576,9 +1041,19 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                             val r = PDRectangle(minOf(a.x, b.x), minOf(a.y, b.y),
                                                 kotlin.math.abs(b.x - a.x).coerceAtLeast(2f),
                                                 kotlin.math.abs(b.y - a.y).coerceAtLeast(2f))
-                                            pending = pending + Pending.Highlight(page, r)
+                                            // Snap to covered words; falls
+                                            // back to plain rect if no text.
+                                            snapHighlight(page, r)
                                         }
-                                        inkDraft = emptyList(); hlDraft = null
+                                        if (mode == "Shape") shapeDraft?.let { (a, b) ->
+                                            if (kotlin.math.abs(b.x - a.x) > 2f ||
+                                                kotlin.math.abs(b.y - a.y) > 2f) {
+                                                pending = pending + Pending.Shape(
+                                                    page, shapeKind, a, b)
+                                                msg = "Shape placed. Save to write it in."
+                                            }
+                                        }
+                                        inkDraft = emptyList(); hlDraft = null; shapeDraft = null
                                     },
                                 )
                             }) {
@@ -593,6 +1068,30 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                 }
                                 is Pending.Sign -> drawRect(T.accent, toScreen(Offset(item.x, item.y)),
                                     Size(160f * boxSize.width / pagePts.width, 60f), style = Stroke(2f))
+                                is Pending.Shape -> {
+                                    val a = toScreen(item.a); val b = toScreen(item.b)
+                                    val tl = Offset(minOf(a.x, b.x), minOf(a.y, b.y))
+                                    val sz = Size(kotlin.math.abs(b.x - a.x),
+                                        kotlin.math.abs(b.y - a.y))
+                                    when (item.kind) {
+                                        "circle" -> drawOval(Color(0xFFD93333), tl, sz, style = Stroke(3f))
+                                        "line", "arrow" -> {
+                                            drawLine(Color(0xFFD93333), a, b, strokeWidth = 3f)
+                                            if (item.kind == "arrow") {
+                                                drawCircle(Color(0xFFD93333), 6f, b)
+                                            }
+                                        }
+                                        else -> drawRect(Color(0xFFD93333), tl, sz, style = Stroke(3f))
+                                    }
+                                }
+                                is Pending.SnappedHighlight -> {
+                                    for (r in item.quads) {
+                                        val tl = toScreen(Offset(r.lowerLeftX, r.upperRightY))
+                                        val br = toScreen(Offset(r.upperRightX, r.lowerLeftY))
+                                        drawRect(Color(0x66FFD84D), tl,
+                                            Size(br.x - tl.x, br.y - tl.y))
+                                    }
+                                }
                                 is Pending.Text -> {
                                     val at = toScreen(Offset(item.x, item.y))
                                     val px = item.size * boxSize.width / pagePts.width
@@ -615,6 +1114,17 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                 val tl = toScreen(Offset(minOf(a.x, b.x), maxOf(a.y, b.y)))
                                 val br = toScreen(Offset(maxOf(a.x, b.x), minOf(a.y, b.y)))
                                 drawRect(Color(0x66FFD84D), tl, Size(br.x - tl.x, br.y - tl.y))
+                            }
+                            shapeDraft?.let { (a, b) ->
+                                val sa = toScreen(a); val sb = toScreen(b)
+                                val tl = Offset(minOf(sa.x, sb.x), minOf(sa.y, sb.y))
+                                val sz = Size(kotlin.math.abs(sb.x - sa.x),
+                                    kotlin.math.abs(sb.y - sa.y))
+                                when (shapeKind) {
+                                    "circle" -> drawOval(Color(0xFFD93333), tl, sz, style = Stroke(3f))
+                                    "line", "arrow" -> drawLine(Color(0xFFD93333), sa, sb, strokeWidth = 3f)
+                                    else -> drawRect(Color(0xFFD93333), tl, sz, style = Stroke(3f))
+                                }
                             }
                         }
                     } else Txt("Rendering page...", 14, Dim)
@@ -698,6 +1208,28 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             else "Text placed. Save to write it in."
                         }
                         textAt = null
+                    }
+                }
+            }
+        }
+        annotEditTarget?.let { ref ->
+            DialogueWindow("Edit annotation text", onDismiss = { annotEditTarget = null }) {
+                Spacer(Modifier.height(10.dp))
+                Column {
+                    BasicTextField(annotEditText, { if (!saving) annotEditText = it },
+                        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(vertical = 10.dp)
+                            .semantics { contentDescription = "Annotation text" },
+                        textStyle = TextStyle(color = T.text, fontSize = 14.sp),
+                        cursorBrush = SolidColor(T.text))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { annotEditTarget = null }
+                    DialogIconAction(GIcon.Check, "Queue edit", tint = T.accent, bold = true) {
+                        if (!saving) annotEdits = annotEdits + (ref to annotEditText)
+                        annotEditTarget = null
+                        msg = "Annotation edit queued. Save to apply."
                     }
                 }
             }

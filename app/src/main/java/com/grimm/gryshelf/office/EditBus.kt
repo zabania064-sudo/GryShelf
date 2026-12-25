@@ -25,13 +25,14 @@ object EditBus {
     // not fire reliably on Undo, so track edit depth vs saved depth.
     private var editDepth = 0
     private var savedDepth = 0
-    fun markDirty() { editDepth++; dirty = editDepth != savedDepth }
+    private var redoDepth = 0
+    fun markDirty() { editDepth++; redoDepth = 0; dirty = editDepth != savedDepth }
     fun markSaved() { savedDepth = editDepth; dirty = false }
     fun currentDepth(): Int = editDepth
     // Only the depth captured at save start is saved; edits made during
     // an async write-back stay dirty instead of being silently cleared.
     fun markSavedDepth(depth: Int) { savedDepth = depth; dirty = editDepth != savedDepth }
-    fun markClean() { editDepth = 0; savedDepth = 0; dirty = false }
+    fun markClean() { editDepth = 0; savedDepth = 0; redoDepth = 0; dirty = false }
     var saving by mutableStateOf(false)
     var status by mutableStateOf("")
     // toolbar state from CALLBACK_STATE_CHANGED (.uno:Bold=true etc)
@@ -66,6 +67,21 @@ object EditBus {
     var allPartNames by mutableStateOf<List<String>>(emptyList())
     var partsRefreshTick by mutableIntStateOf(0)
     var requestedPart: Int = -1
+    // Medium pack: PPTX notes view (LOK PART_MODE_NOTES) and present
+    // mode slide advance. OfficePreview applies both; presentDelta is
+    // consumed there so navigation stays in one place.
+    var notesMode by mutableStateOf(false)
+    // Word page-layout refresh tick: page frames are re-read after
+    // reflow so page count/positions never go stale while editing.
+    var layoutTick by mutableIntStateOf(0)
+    // Calc range selection: panel arms it, next two taps anchor and
+    // extend the engine selection (merge/sort/copy need a real range;
+    // a single tapped cell made Merge a silent no-op).
+    var rangeSelectArmed by mutableStateOf(false)
+    var rangeAnchorSet by mutableStateOf(false)
+    var presentTick by mutableIntStateOf(0)
+    var presentDelta: Int = 0
+    fun presentAdvance(delta: Int) { presentDelta = delta; presentTick++ }
     // Freeze panes (v0.9.2): LOK tile paint ignores engine freeze, so
     // the client renders frozen strips itself. Keyed by ENGINE part
     // index -> (rows, cols). initialFreeze comes from the file's own
@@ -168,6 +184,8 @@ object EditBus {
         partIndex = 0; partCount = 0; partNames = emptyList()
         partNativeIndices = emptyList(); enginePartCount = 0; allPartNames = emptyList()
         partsRefreshTick = 0; requestedPart = -1
+        notesMode = false; presentTick = 0; presentDelta = 0
+        layoutTick = 0; rangeSelectArmed = false; rangeAnchorSet = false
         freezeByPart = emptyMap(); initialFreeze = emptyMap()
         invalidateTick = 0; tapTick = 0; lastInvalidate = null
         cellEditActive = false; cellEditTick = 0
@@ -422,13 +440,13 @@ object EditBus {
         p.split(';').mapNotNull { parseRect(it) }.take(200)
 
     // ---- commands (all hop to LOK thread) ----
-    fun uno(command: String, args: String? = null) {
+    fun uno(command: String, args: String? = null, mutatingOverride: Boolean? = null) {
         // While a cell draft is open, Cut/Undo/Redo would act on the
         // engine selection behind the draft's back; the edit surface
         // (check/X) is the only way in or out. Formatting stays live.
         if (cellEditActive && command in CELL_EDIT_BLOCKED_UNO) return
         val doc = document ?: run { status = "Still opening document..."; return }
-        val mutating = command !in READ_ONLY_UNO
+        val mutating = mutatingOverride ?: (command !in READ_ONLY_UNO)
         OfficeRenderer.post {
             try { doc.uno(command, args) } finally {
                 BgLog.log("edit", "uno $command done")
@@ -436,8 +454,15 @@ object EditBus {
             }
         }
         when (command) {
-            ".uno:Undo" -> { editDepth--; dirty = editDepth != savedDepth }
-            ".uno:Redo" -> { editDepth++; dirty = editDepth != savedDepth }
+            // Clamp: Undo at depth 0 / Redo with nothing undone are
+            // engine no-ops and must not move the dirty ledger, or
+            // the star sticks on (or clears) with no real change.
+            ".uno:Undo" -> if (editDepth > 0) {
+                editDepth--; redoDepth++; dirty = editDepth != savedDepth
+            }
+            ".uno:Redo" -> if (redoDepth > 0) {
+                editDepth++; redoDepth--; dirty = editDepth != savedDepth
+            }
             else -> if (mutating) markDirty()
         }
     }
@@ -593,6 +618,10 @@ object EditBus {
                 partsRefreshTick++
             }
         }
+    }
+    fun applyNotesMode(on: Boolean) {
+        notesMode = on
+        forceInvalidate("notesMode", immediate = true)
     }
     fun saveTo(temp: java.io.File, formatExt: String, onDone: (Boolean, String) -> Unit) {
         val doc = document ?: run { onDone(false, "Document not ready"); return }

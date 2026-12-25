@@ -240,7 +240,7 @@ internal object OfficeRenderer {
         }
     }
 
-    private fun readWordPages(result: String?): List<IntRect> {
+    internal fun readWordPages(result: String?): List<IntRect> {
         if (result.isNullOrBlank()) return emptyList()
         val pages = result.split(';')
         if (pages.size > 10_000) return emptyList()
@@ -384,7 +384,7 @@ internal class OfficeDocument(
     private val directory: File,
     parts: List<OfficePart>,
     wordPages: List<IntRect>,
-    isPdf: Boolean,
+    private val isPdf: Boolean,
     private val hiddenNames: Set<String> = emptySet(),
     enginePartCount: Int = parts.size,
     allPartNames: List<String> = parts.map { it.name },
@@ -416,33 +416,50 @@ internal class OfficeDocument(
     }
     private var currentPart = -1
     private val cachedGrids = mutableMapOf<Int, Pair<IntRect, OfficeGridHeaders>>()
-    private val pageLayout = run {
-        val sources = if (isPdf) parts.indices.map { index ->
+    // Mutable: Word edits reflow pages (count, sizes, positions).
+    // The open-time layout went stale, clipping new pages and
+    // misplacing caret/tap mapping. refreshWordLayout re-reads it.
+    private var pageLayout: List<OfficePage> = buildPageLayout(
+        if (isPdf) parts.indices.map { index ->
             selectPart(index)
             val width = document.getDocumentWidth()
             val height = document.getDocumentHeight()
             check(width in 1..Int.MAX_VALUE.toLong() && height in 1..Int.MAX_VALUE.toLong())
             IntRect(IntOffset.Zero, IntSize(width.toInt(), height.toInt()))
-        } else wordPages
-        val width = sources.maxOfOrNull { it.width } ?: return@run emptyList()
+        } else wordPages)
+    private fun buildPageLayout(sources: List<IntRect>): List<OfficePage> {
+        val width = sources.maxOfOrNull { it.width } ?: return emptyList()
         val gap = 240
         var top = 0
-        sources.mapIndexed { index, source ->
-            val size = IntSize(width, (source.height.toDouble() * width / source.width).roundToInt())
+        return sources.mapIndexed { index, source ->
+            // Frame keeps the page's own width, centered in the stack:
+            // stretching a narrower page (A5/landscape mix) to the
+            // widest page distorted layout and tap mapping.
+            val size = IntSize(source.width, source.height)
             check(size.height <= Int.MAX_VALUE - top - gap)
-            val frame = IntRect(IntOffset(0, top), size)
+            val frame = IntRect(IntOffset((width - source.width) / 2, top), size)
             top = frame.bottom + gap
             OfficePage(if (isPdf) index else 0, source, frame)
         }
     }
-    private val layoutSize = pageLayout.lastOrNull()?.let { last ->
-        IntSize(pageLayout.maxOf { it.frame.width }, last.frame.bottom)
+    // LOK thread only. Returns true when the layout actually changed.
+    fun refreshWordLayout(): Boolean {
+        if (isPdf) return false
+        val pages = OfficeRenderer.readWordPages(document.getPartPageRectangles())
+        if (pages.isEmpty()) return false
+        val next = buildPageLayout(pages)
+        if (next == pageLayout) return false
+        pageLayout = next
+        return true
     }
-    val pageFrames = pageLayout.map { it.frame }
-    val pageTops = pageFrames.map { it.top }
+    private val layoutSize: IntSize? get() = pageLayout.lastOrNull()?.let { last ->
+        IntSize(pageLayout.maxOf { it.frame.right }, last.frame.bottom)
+    }
+    val pageFrames: List<IntRect> get() = pageLayout.map { it.frame }
+    val pageTops: List<Int> get() = pageFrames.map { it.top }
 
     fun measure(part: Int): IntSize {
-        if (layoutSize != null) return layoutSize
+        layoutSize?.let { return it }
         selectPart(part)
         return IntSize(
             document.getDocumentWidth().coerceIn(1, Int.MAX_VALUE.toLong()).toInt(),
@@ -533,6 +550,12 @@ internal class OfficeDocument(
 
     // ---- editing (LOK thread only) ----
     fun uno(command: String, args: String?) = document.postUnoCommand(command, args, false)
+    // LOK thread only. Notes mode re-renders parts as notes pages.
+    fun setPartMode(notes: Boolean) {
+        document.setPartMode(if (notes) Document.PART_MODE_NOTES else Document.PART_MODE_SLIDE)
+        currentPart = -1
+        cachedGrids.clear()
+    }
     fun keyChar(ch: Char) {
         when (ch) {
             '\n', '\r' -> key(EditBus.KEY_RETURN, 0)
@@ -553,6 +576,13 @@ internal class OfficeDocument(
     fun mouse(x: Int, y: Int, count: Int) {
         document.postMouseEvent(Document.MOUSE_EVENT_BUTTON_DOWN, x, y, count, Document.MOUSE_BUTTON_LEFT, 0)
         document.postMouseEvent(Document.MOUSE_EVENT_BUTTON_UP, x, y, count, Document.MOUSE_BUTTON_LEFT, 0)
+    }
+    // Range selection drag: down at anchor, move, up at extent. The
+    // engine ends with a real cell range selected (merge/sort/copy).
+    fun mouseDrag(x1: Int, y1: Int, x2: Int, y2: Int) {
+        document.postMouseEvent(Document.MOUSE_EVENT_BUTTON_DOWN, x1, y1, 1, Document.MOUSE_BUTTON_LEFT, 0)
+        document.postMouseEvent(Document.MOUSE_EVENT_MOVE, x2, y2, 1, Document.MOUSE_BUTTON_LEFT, 0)
+        document.postMouseEvent(Document.MOUSE_EVENT_BUTTON_UP, x2, y2, 1, Document.MOUSE_BUTTON_LEFT, 0)
     }
     fun saveAs(temp: java.io.File, formatExt: String) {
         if (temp.exists()) temp.delete()
@@ -690,8 +720,46 @@ fun OfficePreview(
             EditBus.forceInvalidate("partsRefresh", immediate = true)
         }
     }
+    // Present mode advance (medium pack): OfficeActivity overlay taps
+    // land here so part navigation stays single-sourced.
+    LaunchedEffect(EditBus.presentTick) {
+        if (EditBus.presentTick > 0 && EditBus.presentDelta != 0) {
+            val target = (part + EditBus.presentDelta)
+                .coerceIn(0, (loaded.parts.size - 1).coerceAtLeast(0))
+            EditBus.presentDelta = 0
+            if (target != part) part = target
+        }
+    }
+    // PPTX notes view toggle: switch engine part mode on the LOK
+    // thread, then force a repaint of the current part.
+    LaunchedEffect(EditBus.notesMode, loaded) {
+        if (format == OfficeFormat.SLIDES) {
+            withContext(OfficeRenderer.dispatcher) { loaded.setPartMode(EditBus.notesMode) }
+            partsVersion++
+            EditBus.forceInvalidate("notesMode", immediate = true)
+        }
+    }
+    // Word reflow: re-read page frames shortly after edits settle.
+    // Without this, added pages never appear and caret/tap mapping
+    // drifts from the rendered stack.
+    LaunchedEffect(EditBus.invalidateTick, loaded) {
+        if (format == OfficeFormat.WORD && EditBus.invalidateTick > 0) {
+            delay(450)
+            val changed = withContext(OfficeRenderer.dispatcher) {
+                runCatching { loaded.refreshWordLayout() }.getOrDefault(false)
+            }
+            if (changed) {
+                EditBus.layoutTick++
+                EditBus.forceInvalidate("pageLayout", immediate = true)
+            }
+        }
+    }
     val partSafe = part.coerceIn(0, (loaded.parts.size - 1).coerceAtLeast(0))
     LaunchedEffect(partSafe, partsVersion, loaded) {
+        // Range anchor belongs to one sheet; switching cancels it.
+        if (EditBus.rangeAnchorSet) {
+            EditBus.rangeSelectArmed = false; EditBus.rangeAnchorSet = false
+        }
         EditBus.partIndex = partSafe
         EditBus.partCount = loaded.parts.size
         EditBus.partNames = loaded.parts.map { it.name }
@@ -706,7 +774,7 @@ fun OfficePreview(
         remember(loaded, partSafe) { mutableStateOf(OfficeViewport()) }
     }
     var page by remember(loaded) { mutableIntStateOf(0) }
-    val count = if (format.isContinuous) loaded.pageTops.size
+    val count = if (format.isContinuous) loaded.pageTops.size.also { EditBus.layoutTick }
         else loaded.parts.size.also { partsVersion }
     fun goTo(index: Int) {
         if (index !in 0 until count) return
@@ -985,7 +1053,7 @@ private fun OfficePartSurface(
     modifier: Modifier,
 ) {
     var extent by remember(document, part) { mutableStateOf<IntSize?>(null) }
-    LaunchedEffect(document, part) {
+    LaunchedEffect(document, part, EditBus.layoutTick) {
         extent = withContext(OfficeRenderer.dispatcher) { document.measure(part) }
     }
     val documentSize = extent
@@ -1292,6 +1360,7 @@ private fun OfficePartSurface(
         val drawOrder = remember(sharpFrames) { sharpFrames.sortedBy { it.tile.rasterScale } }
         val loading = if (isContinuous) drawOrder.isEmpty() else rendered == null
         val tapTracker = remember { TapTracker() }
+        var rangeAnchorPoint by remember { mutableStateOf<IntOffset?>(null) }
         // Cell overlay editor pan (v0.9.1): on edit entry, if the cell
         // is off-viewport or under the IME (imePadding already shrinks
         // this Box above the keyboard, so below-viewport = under IME),
@@ -1384,6 +1453,28 @@ private fun OfficePartSurface(
                         }
                         val docPoint = document.layoutToDoc(layout) ?: return@awaitEachGesture
                         when {
+                            // Range selection armed from the panel:
+                            // first tap anchors, second tap drags the
+                            // engine selection to a real range.
+                            isWorkbook && EditBus.rangeSelectArmed && !isDouble -> {
+                                EditBus.commitCellEdit()
+                                if (!EditBus.rangeAnchorSet) {
+                                    EditBus.rangeAnchorSet = true
+                                    EditBus.status = "Range start set. Tap the opposite corner cell."
+                                    OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 1) }
+                                    rangeAnchorPoint = docPoint
+                                } else {
+                                    val anchor = rangeAnchorPoint
+                                    EditBus.rangeSelectArmed = false
+                                    EditBus.rangeAnchorSet = false
+                                    EditBus.status = "Range selected. Merge, sort, copy now act on it."
+                                    if (anchor != null) OfficeRenderer.post {
+                                        document.mouseDrag(anchor.x, anchor.y, docPoint.x, docPoint.y)
+                                    }
+                                    rangeAnchorPoint = null
+                                }
+                                EditBus.tapTick++
+                            }
                             // Double-tap a cell: surface cell-edit mode
                             // (formula-bar editor, check/X). Engine in-cell
                             // edit (mouse count 2) is the laggy path on

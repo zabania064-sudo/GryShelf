@@ -44,3 +44,41 @@
 - Composing word appears in the document on commit (space/punctuation/
   finish), not per keystroke: device test must confirm Gboard commit
   cadence feels right. All UNVERIFIED until Director test.
+
+# GryShelf v0.9.3 medium pack + shipped-defect fixes (2026-12-25, device UNVERIFIED)
+- Fixes first: Word page layout re-read after reflow (new pages appear,
+  narrower pages no longer stretched); sheet tabs + robust freeze cell
+  address parse; PPTX line spacing via Impress LineSpacing dispatch;
+  export PDF/PNG via SAF CreateDocument for content:// originals (was
+  writing into invisible cache); PDF flatten works without a field
+  edit, proportional render cap (rotated/tall pages undistorted),
+  save snapshot prefix-drop, per-field form errors reported; Calc
+  range selection by two taps so Merge/sort/copy act on a real range;
+  clipboard copy/paste respect the live cell draft; Undo/Redo dirty
+  ledger clamped (no-op undo/redo cannot stick or clear the star).
+- Word: find/replace (ExecuteSearch), insert image (SAF, 12MB cap) and
+  table, header/footer/page number/count fields, paper+margins dialog,
+  spellcheck toggle (no hunspell dictionary in engine assets: squiggles
+  depend on engine data, device check owed), create new DOCX.
+- Excel: number formats (currency/percent/date/decimal/thousands/
+  general/decimals), sort A-Z/Z-A, auto filter, function autocomplete
+  chips over the formula bar, named ranges viewer + insert into formula
+  (creation deferred: DefineName dispatch args unverified), insert
+  image/chart, find/replace, create new XLSX. Conditional formatting
+  editor deferred: dialog-only dispatch, args unverified, no fake button.
+- PDF: thumbnails, outline, zoom 100-300%, shapes (rect/circle/line/
+  arrow), text-snapped highlight (drag snap + highlight all matches),
+  annotation list with identity-checked edit/delete on save, compress
+  copy (image downscale >1600px, kept only if smaller), create new PDF.
+- PPTX: text edit (shipped), insert image/table/chart, find/replace,
+  speaker notes view (LOK part mode), present mode (tap advance),
+  export PDF/PNG, create new PPTX. Layout change, transitions, shape
+  insert deferred: dispatch/draw-mode unverified on this surface.
+- Stress fixtures: fixtures/make_stress_fixtures.py generates 10k-row
+  XLSX (formulas, freeze, merge, hidden sheet, named ranges), 200-page
+  DOCX with 20 images, 100-page PDF (outline, annotations, form,
+  rotated page), 60-slide PPTX. Outputs gitignored under fixtures/stress/.
+- Tests: MediumPack JVM test pass; stress packages XML-valid, openpyxl
+  reads XLSX, PdfBox JVM reads PDF outline/annotations/rotation
+  (text-stripper/flatten need real Android, stub limits on JVM).
+  Full APK compile-verified only; device retest owed for every dispatch.

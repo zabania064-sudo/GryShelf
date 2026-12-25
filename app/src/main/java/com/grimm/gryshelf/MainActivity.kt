@@ -169,6 +169,33 @@ fun App(db: Db, viewUri: String?) {
     val scope = rememberCoroutineScope()
 
     fun openDoc(doc: Doc) { db.touch(doc.uri); screen = Screen.Reader(doc.copy(lastOpened = System.currentTimeMillis())) }
+    fun createNew(type: String) {
+        // Blank document in app Documents storage, indexed and opened
+        // straight in the editor. Unique name, never overwrites.
+        scope.launch {
+            val doc = withContext(Dispatchers.IO) {
+                try {
+                    val dir = File(ctx.getExternalFilesDir(
+                        android.os.Environment.DIRECTORY_DOCUMENTS) ?: ctx.filesDir,
+                        "GryShelf").apply { mkdirs() }
+                    val ext = type.lowercase()
+                    var n = 1
+                    var file = File(dir, "Untitled.$ext")
+                    while (file.exists()) { n++; file = File(dir, "Untitled-$n.$ext") }
+                    file.writeBytes(blankDocumentBytes(type, file.nameWithoutExtension))
+                    check(file.length() > 0) { "empty document" }
+                    val uri = Uri.fromFile(file).toString()
+                    val d = Doc(uri, file.name, ext, type, file.length(),
+                        file.lastModified(), "created", "", "", "", 0, "")
+                    db.upsert(d); db.touch(uri)
+                    d
+                } catch (t: Throwable) { ErrLog.add("create-new", t); null }
+            }
+            if (doc != null) { status = "Created ${doc.name}"; refresh++
+                screen = Screen.Editor(doc) }
+            else status = "Could not create a new $type document"
+        }
+    }
     fun openBookmark(b: Bookmark) {
         val doc = db.get(b.uri) ?: return
         db.setProgress(b.uri, b.position); openDoc(doc.copy(progress = b.position))
@@ -298,6 +325,7 @@ fun App(db: Db, viewUri: String?) {
                             when (page) {
                                 0 -> HomeTab(db, refresh, status, onRescan = { rescanAll() },
                                     onType = { screen = Screen.TypeList(it) }, onDoc = { openDoc(it) },
+                                    onCreate = { createNew(it) },
                                     onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
                                 1 -> RecentTab(db, refresh, onDoc = { openDoc(it) },
                                     onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
@@ -403,7 +431,8 @@ fun fmtSize(n: Long): String = when {
 
 @Composable
 fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
-            onType: (String) -> Unit, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit = {}) {
+            onType: (String) -> Unit, onDoc: (Doc) -> Unit, onEdit: (Doc) -> Unit = {},
+            onCreate: (String) -> Unit = {}) {
     val recent = remember(refresh) { db.recent() }
     LazyColumn(Modifier.fillMaxSize()) {
         item {
@@ -444,6 +473,16 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
                     }
                 }
                 Spacer(Modifier.height(Tok.tileGap))
+            }
+            Spacer(Modifier.height(16.dp))
+            SectionLabel("Create new")
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (t in listOf("DOCX", "XLSX", "PPTX", "PDF")) {
+                    Box(Modifier.weight(1f)) {
+                        Chip(t, false) { onCreate(t) }
+                    }
+                }
             }
             Spacer(Modifier.height(12.dp))
             SectionLabel("Recent")
@@ -1169,7 +1208,7 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         Spacer(Modifier.height(22.dp))
         SectionLabel("About")
         Spacer(Modifier.height(10.dp))
-        Txt("GryShelf 0.9.2\nYour documents stay on this device. No account, no cloud, no ads.", 14, T.text2)
+        Txt("GryShelf 0.9.3\nYour documents stay on this device. No account, no cloud, no ads.", 14, T.text2)
         Spacer(Modifier.height(24.dp))
         SectionLabel("Diagnostics")
         Spacer(Modifier.height(10.dp))
