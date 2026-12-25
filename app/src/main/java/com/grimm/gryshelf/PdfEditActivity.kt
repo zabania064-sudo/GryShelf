@@ -36,6 +36,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -51,7 +53,10 @@ import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationTextMarkup
@@ -67,6 +72,9 @@ private sealed class Pending {
     data class Ink(override val page: Int, val points: List<Offset>) : Pending() // page points, y-up
     data class Highlight(override val page: Int, val rect: PDRectangle) : Pending()
     data class Sign(override val page: Int, val x: Float, val y: Float, val bmp: Bitmap) : Pending()
+    // Added text stamp (content stream), not editing existing text.
+    data class Text(override val page: Int, val x: Float, val y: Float,
+                    val text: String, val size: Float) : Pending()
 }
 
 class PdfEditActivity : ComponentActivity() {
@@ -108,6 +116,14 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     var flatten by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var confirmClose by remember { mutableStateOf(false) }
+    var reloadTick by remember { mutableIntStateOf(0) }
+    var textAt by remember { mutableStateOf<Offset?>(null) }
+    var textDraft by remember { mutableStateOf("") }
+    var textSize by remember { mutableStateOf(14f) }
+    var confirmDeletePage by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<Int>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
     val dirty = pending.isNotEmpty() || fieldValues.isNotEmpty()
 
     fun toPdf(o: Offset): Offset {
@@ -121,7 +137,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         return Offset(o.x * sx, boxSize.height - o.y * sy)
     }
 
-    LaunchedEffect(file, page) {
+    LaunchedEffect(file, page, reloadTick) {
         val r = withContext(Dispatchers.IO) {
             try {
                 val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -139,7 +155,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         }
         if (r != null) { bitmap = r.first; pagePts = r.second } else msg = "Could not render this PDF page"
     }
-    LaunchedEffect(file) {
+    LaunchedEffect(file, reloadTick) {
         fields = withContext(Dispatchers.IO) {
             try {
                 PDDocument.load(file).use { doc ->
@@ -202,6 +218,25 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                         cs.drawImage(img, item.x, item.y - h, w, h)
                                     }
                                 }
+                                is Pending.Text -> {
+                                    // Helvetica (WinAnsi): unsupported glyphs
+                                    // become '?' rather than failing the save.
+                                    val clean = item.text.map { ch ->
+                                        if (ch == '\n' || ch.code in 32..255) ch else '?'
+                                    }.joinToString("")
+                                    PDPageContentStream(doc, pg, PDPageContentStream.AppendMode.APPEND, true).use { cs ->
+                                        cs.beginText()
+                                        cs.setFont(PDType1Font.HELVETICA, item.size)
+                                        cs.setNonStrokingColor(0f, 0f, 0f)
+                                        cs.setLeading(item.size * 1.25f)
+                                        cs.newLineAtOffset(item.x, item.y)
+                                        clean.split('\n').forEachIndexed { i, line ->
+                                            if (i > 0) cs.newLine()
+                                            if (line.isNotEmpty()) cs.showText(line)
+                                        }
+                                        cs.endText()
+                                    }
+                                }
                             }
                         }
                         val form = doc.documentCatalog.acroForm
@@ -230,6 +265,114 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         }
     }
 
+    // Page operations apply immediately to the file (atomic replace,
+    // one-time .bak) so pending-mark page indices can never shift
+    // under unsaved marks: unsaved marks must be saved first.
+    fun pageOp(op: String) {
+        if (saving) return
+        if (dirty && op != "extract") {
+            msg = "Save your marks first, then change pages."
+            return
+        }
+        saving = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    if (op == "extract") {
+                        val base = file.nameWithoutExtension
+                        var dest = File(file.parentFile, "$base-p${page + 1}.pdf")
+                        var n = 1
+                        while (dest.exists()) {
+                            dest = File(file.parentFile, "$base-p${page + 1}-$n.pdf"); n++
+                        }
+                        PDDocument.load(file).use { doc ->
+                            if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
+                            PDDocument().use { out ->
+                                out.importPage(doc.getPage(page.coerceIn(0, doc.numberOfPages - 1)))
+                                out.save(dest)
+                            }
+                        }
+                        check(dest.length() > 0) { "empty output" }
+                        return@withContext "Extracted page ${page + 1} to ${dest.name}" +
+                            if (dirty) " (unsaved marks not included)" else ""
+                    }
+                    val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
+                    var newPage = page
+                    PDDocument.load(file).use { doc ->
+                        if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
+                        val total = doc.numberOfPages
+                        val idx = page.coerceIn(0, total - 1)
+                        val pg = doc.getPage(idx)
+                        when (op) {
+                            "rotate" -> pg.rotation = (pg.rotation + 90) % 360
+                            "delete" -> {
+                                check(total > 1) { "Cannot delete the only page" }
+                                doc.removePage(idx)
+                                newPage = idx.coerceAtMost(total - 2)
+                            }
+                            "moveLeft" -> if (idx > 0) {
+                                val prev = doc.getPage(idx - 1)
+                                doc.pages.remove(pg); doc.pages.insertBefore(pg, prev)
+                                newPage = idx - 1
+                            }
+                            "moveRight" -> if (idx < total - 1) {
+                                val next = doc.getPage(idx + 1)
+                                doc.pages.remove(pg); doc.pages.insertAfter(pg, next)
+                                newPage = idx + 1
+                            }
+                            "insertBlank" -> {
+                                doc.pages.insertAfter(PDPage(pg.mediaBox), pg)
+                                newPage = idx + 1
+                            }
+                            "duplicate" -> {
+                                val copy = doc.importPage(pg)
+                                doc.pages.remove(copy); doc.pages.insertAfter(copy, pg)
+                                newPage = idx + 1
+                            }
+                            else -> error("Unknown page operation")
+                        }
+                        doc.save(temp)
+                    }
+                    check(temp.length() > 0) { "empty output" }
+                    val bak = File(file.parentFile, file.name + ".bak")
+                    if (!bak.exists()) file.copyTo(bak)
+                    check(temp.renameTo(file)) { "atomic rename failed" }
+                    page = newPage
+                    reloadTick++
+                    "Page operation saved (original kept once as ${file.name}.bak)"
+                } catch (t: Throwable) { "Page operation failed: ${t.message}" }
+            }
+            saving = false; msg = result
+        }
+    }
+
+    fun runSearch() {
+        val query = searchQuery.trim()
+        if (query.isEmpty() || searching) return
+        searching = true
+        scope.launch {
+            val hits = withContext(Dispatchers.IO) {
+                try {
+                    PDDocument.load(file).use { doc ->
+                        if (doc.isEncrypted) return@use emptyList<Int>()
+                        (0 until doc.numberOfPages).filter { i ->
+                            val stripper = PDFTextStripper().apply {
+                                sortByPosition = true
+                                startPage = i + 1
+                                endPage = i + 1
+                            }
+                            stripper.getText(doc).contains(query, ignoreCase = true)
+                        }
+                    }
+                } catch (t: Throwable) { emptyList() }
+            }
+            searching = false
+            searchResults = hits
+            msg = if (hits.isEmpty()) "No pages contain \"$query\" (scanned pages have no text)"
+                  else "Found on ${hits.size} page(s)"
+        }
+    }
+
     BackHandler { if (dirty) confirmClose = true else onClose() }
     Box(Modifier.fillMaxSize().background(T.bg)) {
         Column(Modifier.fillMaxSize().padding(8.dp)) {
@@ -243,10 +386,11 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             Hairline()
             // v0.8.2: mode icons pinned row (fits 360dp), page nav pinned right,
             // Undo appears left of nav; nothing essential scrolls off-screen.
-            Row(Modifier.fillMaxWidth(),
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 for ((m, icon) in listOf("Note" to GIcon.Note, "Ink" to GIcon.Ink,
-                        "Highlight" to GIcon.Highlight, "Sign" to GIcon.Sign, "Form" to GIcon.Form)) {
+                        "Highlight" to GIcon.Highlight, "Sign" to GIcon.Sign, "Form" to GIcon.Form,
+                        "Text" to GIcon.Text, "Pages" to GIcon.Grid, "Search" to GIcon.Search)) {
                     IconAction(icon, m, selected = mode == m, selectable = true) { mode = m }
                 }
             }
@@ -291,6 +435,49 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         if (flatten) "Flatten on save: yes" else "Flatten on save: no",
                         tint = if (flatten) T.accent else T.text) { flatten = !flatten }
                 }
+            } else if (mode == "Pages") {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    Txt("Page ${page + 1} of $count. Page changes save immediately" +
+                        " (original kept once as .bak). Save marks first.", 13, T.text2)
+                    Spacer(Modifier.height(10.dp))
+                    DialogIconAction(GIcon.Rotate, "Rotate page") { pageOp("rotate") }
+                    DialogIconAction(GIcon.Back, "Move page left",
+                        tint = if (page > 0) T.text else T.text3) { pageOp("moveLeft") }
+                    DialogIconAction(GIcon.Chevron, "Move page right",
+                        tint = if (page + 1 < count) T.text else T.text3) { pageOp("moveRight") }
+                    DialogIconAction(GIcon.Plus, "Insert blank page after") { pageOp("insertBlank") }
+                    DialogIconAction(GIcon.Copy, "Duplicate page") { pageOp("duplicate") }
+                    DialogIconAction(GIcon.Share, "Extract page as new PDF") { pageOp("extract") }
+                    DialogIconAction(GIcon.Trash, "Delete page", tint = T.danger) {
+                        if (count > 1) confirmDeletePage = true
+                        else msg = "Cannot delete the only page"
+                    }
+                }
+            } else if (mode == "Search") {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    Txt("Search text in this PDF. Scanned pages have no text layer.",
+                        13, T.text2)
+                    Spacer(Modifier.height(10.dp))
+                    Column {
+                        BasicTextField(searchQuery, { searchQuery = it },
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .padding(vertical = 12.dp)
+                                .semantics { contentDescription = "Search text" },
+                            textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                            cursorBrush = SolidColor(T.accent), singleLine = true)
+                        Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    DialogIconAction(GIcon.Search,
+                        if (searching) "Searching..." else "Find",
+                        tint = T.accent, bold = true) { runSearch() }
+                    Spacer(Modifier.height(8.dp))
+                    for (hit in searchResults) {
+                        DialogIconAction(GIcon.Doc, "Page ${hit + 1}") {
+                            page = hit; mode = "Note"
+                        }
+                    }
+                }
             } else {
                 Box(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                     val bmp = bitmap
@@ -302,6 +489,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                 detectTapGestures(onTap = { o ->
                                     when (mode) {
                                         "Note" -> { noteAt = toPdf(o); noteText = "" }
+                                        "Text" -> { textAt = toPdf(o); textDraft = "" }
                                         "Sign" -> {
                                             if (signStrokes.isEmpty()) msg = "Draw your signature in the pad below first"
                                             else {
@@ -349,6 +537,21 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                 }
                                 is Pending.Sign -> drawRect(T.accent, toScreen(Offset(item.x, item.y)),
                                     Size(160f * boxSize.width / pagePts.width, 60f), style = Stroke(2f))
+                                is Pending.Text -> {
+                                    val at = toScreen(Offset(item.x, item.y))
+                                    val px = item.size * boxSize.width / pagePts.width
+                                    drawIntoCanvas { canvas ->
+                                        val paint = android.graphics.Paint(
+                                            android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                                            color = android.graphics.Color.BLACK
+                                            textSize = px
+                                        }
+                                        item.text.split('\n').forEachIndexed { i, line ->
+                                            canvas.nativeCanvas.drawText(
+                                                line, at.x, at.y + i * px * 1.25f, paint)
+                                        }
+                                    }
+                                }
                             }
                             if (inkDraft.size > 1) drawPath(pathOf(inkDraft.map { toScreen(it) }),
                                 Color(0xFFD93333), style = Stroke(3f))
@@ -396,6 +599,56 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     DialogIconAction(GIcon.Check, "OK", tint = T.accent, bold = true) {
                         if (noteText.isNotBlank()) pending = pending + Pending.Note(page, at.x, at.y, noteText)
                         noteAt = null
+                    }
+                }
+            }
+        }
+        textAt?.let { at ->
+            DialogueWindow("Add text", onDismiss = { textAt = null }) {
+                Spacer(Modifier.height(10.dp))
+                Column {
+                    BasicTextField(textDraft, { textDraft = it },
+                        Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(vertical = 10.dp)
+                            .semantics { contentDescription = "Text to add" },
+                        textStyle = TextStyle(color = T.text, fontSize = 14.sp),
+                        cursorBrush = SolidColor(T.text))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (size in listOf(12f, 14f, 18f, 24f)) {
+                        DialogIconAction(GIcon.Text, "${size.toInt()}pt",
+                            tint = if (textSize == size) T.accent else T.text) {
+                            textSize = size
+                        }
+                    }
+                }
+                Txt("Added on top of the page. Existing PDF text is not edited.",
+                    12, T.text2)
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { textAt = null }
+                    DialogIconAction(GIcon.Check, "Add", tint = T.accent, bold = true) {
+                        if (textDraft.isNotBlank()) {
+                            pending = pending + Pending.Text(page, at.x, at.y, textDraft, textSize)
+                            msg = "Text placed. Save to write it in."
+                        }
+                        textAt = null
+                    }
+                }
+            }
+        }
+        if (confirmDeletePage) {
+            DialogueWindow("Delete page",
+                "Delete page ${page + 1} of $count? This saves immediately." +
+                    " The original is kept once as ${file.name}.bak",
+                onDismiss = { confirmDeletePage = false }) {
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { confirmDeletePage = false }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Trash, "Delete", tint = T.danger) {
+                        confirmDeletePage = false; pageOp("delete")
                     }
                 }
             }
