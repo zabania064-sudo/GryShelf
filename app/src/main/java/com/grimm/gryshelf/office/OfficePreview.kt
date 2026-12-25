@@ -209,7 +209,7 @@ internal object OfficeRenderer {
             }
             val wordPages = if (format == OfficeFormat.WORD) readWordPages(opened.getPartPageRectangles())
                 else emptyList()
-            return OfficeDocument(opened, directory, parts, wordPages, isPdf).also {
+            return OfficeDocument(opened, directory, parts, wordPages, isPdf, hidden).also {
                 EditBus.document = it; EditBus.format = format; EditBus.docReady = true
             }
         } catch (error: Throwable) {
@@ -307,10 +307,29 @@ private data class OfficePage(val part: Int, val source: IntRect, val frame: Int
 internal class OfficeDocument(
     private val document: Document,
     private val directory: File,
-    val parts: List<OfficePart>,
+    parts: List<OfficePart>,
     wordPages: List<IntRect>,
     isPdf: Boolean,
+    private val hiddenNames: Set<String> = emptySet(),
 ) {
+    // Mutable: sheet/slide structural ops change engine parts; the
+    // open-time list goes stale until refreshParts re-reads it.
+    var parts: List<OfficePart> = parts
+        private set
+
+    // LOK thread only. Re-read parts after a structural op; hidden
+    // workbook sheets stay filtered. currentPart resets so the next
+    // render re-selects instead of trusting a shifted index.
+    fun refreshParts(format: OfficeFormat) {
+        val total = document.getParts()
+        if (total !in 1..10_000) return
+        val all = List(total) { OfficePart(it, document.getPartName(it).orEmpty()) }
+        parts = if (format == OfficeFormat.WORKBOOK) {
+            all.filterNot { it.name in hiddenNames }.ifEmpty { all }
+        } else all
+        currentPart = -1
+        cachedGrids.clear()
+    }
     private var currentPart = -1
     private val cachedGrids = mutableMapOf<Int, Pair<IntRect, OfficeGridHeaders>>()
     private val pageLayout = run {
@@ -445,6 +464,7 @@ internal class OfficeDocument(
         document.postKeyEvent(Document.KEY_EVENT_RELEASE, charCode, keyCode)
     }
     fun pasteText(text: String) { document.paste("text/plain;charset=utf-8", text) }
+    fun resetSelection() { document.resetSelection() }
     fun selectedText(): String = document.getTextSelection("text/plain;charset=utf-8").orEmpty()
     fun mouse(x: Int, y: Int, count: Int) {
         document.postMouseEvent(Document.MOUSE_EVENT_BUTTON_DOWN, x, y, count, Document.MOUSE_BUTTON_LEFT, 0)
@@ -569,14 +589,38 @@ fun OfficePreview(
     }
 
     var part by remember(loaded) { mutableIntStateOf(0) }
+    var partsVersion by remember(loaded) { mutableIntStateOf(0) }
+    // Structural sheet/slide ops: re-read engine parts on the LOK
+    // thread (queued after the op), then land on the requested part.
+    LaunchedEffect(EditBus.partsRefreshTick) {
+        if (EditBus.partsRefreshTick > 0) {
+            withContext(OfficeRenderer.dispatcher) { loaded.refreshParts(format) }
+            val req = EditBus.requestedPart
+            EditBus.requestedPart = -1
+            part = when {
+                req in loaded.parts.indices -> req
+                part >= loaded.parts.size -> (loaded.parts.size - 1).coerceAtLeast(0)
+                else -> part
+            }
+            partsVersion++
+            EditBus.forceInvalidate("partsRefresh", immediate = true)
+        }
+    }
+    val partSafe = part.coerceIn(0, (loaded.parts.size - 1).coerceAtLeast(0))
+    LaunchedEffect(partSafe, partsVersion, loaded) {
+        EditBus.partIndex = partSafe
+        EditBus.partCount = loaded.parts.size
+        EditBus.partNames = loaded.parts.map { it.name }
+    }
     val sheetViewports = remember(loaded) { mutableMapOf<Int, MutableState<OfficeViewport>>() }
     val viewportState = if (format == OfficeFormat.WORKBOOK) {
-        sheetViewports.getOrPut(part) { mutableStateOf(OfficeViewport()) }
+        sheetViewports.getOrPut(partSafe) { mutableStateOf(OfficeViewport()) }
     } else {
-        remember(loaded, part) { mutableStateOf(OfficeViewport()) }
+        remember(loaded, partSafe) { mutableStateOf(OfficeViewport()) }
     }
     var page by remember(loaded) { mutableIntStateOf(0) }
-    val count = if (format.isContinuous) loaded.pageTops.size else loaded.parts.size
+    val count = if (format.isContinuous) loaded.pageTops.size
+        else loaded.parts.size.also { partsVersion }
     fun goTo(index: Int) {
         if (index !in 0 until count) return
         if (format.isContinuous) {
@@ -596,11 +640,11 @@ fun OfficePreview(
 
     val zoom = viewportState.value.zoom
     val navigation = OfficePreviewNavigation(
-        index = if (format.isContinuous) page else part,
+        index = if (format.isContinuous) page else partSafe,
         count = count,
         format = format,
         zoomPercent = (zoom * 100).roundToInt(),
-        sheetName = loaded.parts[part].name.takeIf { format == OfficeFormat.WORKBOOK },
+        sheetName = loaded.parts.getOrNull(partSafe)?.name?.takeIf { format == OfficeFormat.WORKBOOK },
         navigate = ::goTo,
         reset = {
             viewportState.value = if (format == OfficeFormat.SLIDES) OfficeViewport()
@@ -608,9 +652,9 @@ fun OfficePreview(
         },
     )
     Column(modifier.background(colors.surface)) {
-        key(loaded, part) {
+        key(loaded, partSafe, partsVersion) {
             OfficePartSurface(
-                loaded, format, part, viewportState, { page = it }, { goTo(part + it) }, colors,
+                loaded, format, partSafe, viewportState, { page = it }, { goTo(partSafe + it) }, colors,
                 Modifier.weight(1f).fillMaxWidth(),
             )
         }
@@ -626,13 +670,13 @@ fun OfficePreview(
                     Modifier.fillMaxWidth().padding(end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    OfficePartTabs(loaded, part, false, navigation::goTo, colors, Modifier.weight(1f))
+                    OfficePartTabs(loaded, partSafe, false, navigation::goTo, colors, Modifier.weight(1f))
                     OfficeZoomButton(zoom, colors, onClick = navigation::resetZoom)
                 }
                 OfficeFormat.SLIDES -> {
                     OfficePageBar(navigation, zoom, colors)
                     if (count > 1) {
-                        OfficePartTabs(loaded, part, true, navigation::goTo, colors, Modifier.fillMaxWidth())
+                        OfficePartTabs(loaded, partSafe, true, navigation::goTo, colors, Modifier.fillMaxWidth())
                     }
                 }
             }

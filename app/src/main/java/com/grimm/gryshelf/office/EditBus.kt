@@ -43,6 +43,16 @@ object EditBus {
     var selectionRects by mutableStateOf<List<IntRect>>(emptyList())
     var docReady by mutableStateOf(false)
     var format: OfficeFormat? = null
+    // Current part (sheet/slide) mirrored from OfficePreview so the
+    // format panel can run sheet/slide ops against the right index.
+    // partsRefreshTick asks OfficePreview to re-read engine parts after
+    // a structural op (add/rename/remove sheet, add/duplicate/delete
+    // slide); requestedPart is where to land after the refresh.
+    var partIndex by mutableIntStateOf(0)
+    var partCount by mutableIntStateOf(0)
+    var partNames by mutableStateOf<List<String>>(emptyList())
+    var partsRefreshTick by mutableIntStateOf(0)
+    var requestedPart: Int = -1
     // Phase A sheet cell-edit mode (v0.9.0): double-tap opens the surface
     // editor instead of engine in-cell edit, which was the laggy path on
     // device. v0.9.1: the editor is an in-cell overlay (OfficePreview)
@@ -128,6 +138,8 @@ object EditBus {
         states = emptyMap(); cellFormula = ""; cellAddress = ""
         cursorRect = null; cellRect = null; selectionRects = emptyList()
         cursorVisible = false; docReady = false; document = null; format = null
+        partIndex = 0; partCount = 0; partNames = emptyList()
+        partsRefreshTick = 0; requestedPart = -1
         invalidateTick = 0; tapTick = 0; lastInvalidate = null
         cellEditActive = false; cellEditTick = 0
         cellEditCancelTick = 0; cellEditCommitTick = 0; cellEditEndTick = 0
@@ -514,6 +526,43 @@ object EditBus {
             cellFormula = text
             seedCellDraft(text)
             BgLog.log("edit", "cellFormula fallback len=${text.length} addr=$cellAddress")
+        }
+    }
+    // Word count (Writer): no full-text API in LOK, so SelectAll ->
+    // read selection -> reset selection, all on the LOK thread. The
+    // caret/selection is cleared by this; the dialog says so honestly.
+    // Counts only are logged, never document content.
+    fun wordCount(onResult: (String) -> Unit) {
+        val doc = document ?: run { onResult("Document not ready"); return }
+        OfficeRenderer.post {
+            val text = try {
+                doc.uno(".uno:SelectAll", null)
+                doc.selectedText()
+            } catch (t: Throwable) { "" }
+            try { doc.resetSelection() } catch (_: Throwable) {}
+            val words = text.split(Regex("\\s+")).count { it.isNotBlank() }
+            val chars = text.length
+            val charsNoSpaces = text.count { !it.isWhitespace() }
+            val paras = text.split('\n').count { it.isNotBlank() }
+            BgLog.log("edit", "wordCount words=$words chars=$chars")
+            forceInvalidate("wordCount", immediate = true)
+            mainHandler.post {
+                onResult("$words words\n$chars characters ($charsNoSpaces without spaces)\n" +
+                    "$paras paragraphs\n\nSelection was cleared to count.")
+            }
+        }
+    }
+    // Structural op (sheet/slide add/remove/rename, row/col, merge):
+    // commit any cell draft first so LOK-queue order is draft, then op,
+    // then parts refresh on the same single thread.
+    fun structuralUno(command: String, args: String? = null, goToPart: Int = -1) {
+        commitCellEdit()
+        uno(command, args)
+        OfficeRenderer.post {
+            mainHandler.post {
+                requestedPart = goToPart
+                partsRefreshTick++
+            }
         }
     }
     fun saveTo(temp: java.io.File, formatExt: String, onDone: (Boolean, String) -> Unit) {

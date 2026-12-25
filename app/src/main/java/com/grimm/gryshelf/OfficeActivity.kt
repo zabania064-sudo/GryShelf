@@ -25,6 +25,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -89,6 +90,8 @@ class OfficeActivity : ComponentActivity() {
                 var chromeTick by remember { mutableStateOf(0) }
                 var docInput by remember { mutableStateOf<DocInputView?>(null) }
                 var imeFocused by remember { mutableStateOf(false) }
+                var formatOpen by remember { mutableStateOf(false) }
+                var wordCountText by remember { mutableStateOf<String?>(null) }
                 LaunchedEffect(chromeVisible, chromeTick, EditBus.editing) {
                     if (chromeVisible && !EditBus.editing) {
                         kotlinx.coroutines.delay(1200); chromeVisible = false
@@ -119,6 +122,27 @@ class OfficeActivity : ComponentActivity() {
                         } catch (t: Throwable) {
                             msg = "Save failed: ${t.message}"
                             BgLog.log(this@OfficeActivity, "edit", "save replace failed")
+                        }
+                    }
+                }
+                fun doExportPdf() {
+                    // Export a PDF copy beside the original; the working
+                    // document and its dirty state are untouched.
+                    EditBus.commitCellEdit()
+                    val temp = File(cacheDir, "export.pdf")
+                    EditBus.saveTo(temp, "pdf") { ok, err ->
+                        if (!ok) { msg = err.ifBlank { "Export failed" }; return@saveTo }
+                        try {
+                            val base = file.nameWithoutExtension
+                            var dest = File(file.parentFile, "$base.pdf")
+                            var n = 1
+                            while (dest.exists()) { dest = File(file.parentFile, "$base-$n.pdf"); n++ }
+                            temp.copyTo(dest)
+                            check(dest.length() > 0) { "empty PDF" }
+                            msg = "Exported ${dest.name}"
+                            BgLog.log(this@OfficeActivity, "edit", "export pdf ok")
+                        } catch (t: Throwable) {
+                            msg = "Export failed: ${t.message}"
                         }
                     }
                 }
@@ -208,6 +232,8 @@ class OfficeActivity : ComponentActivity() {
                     if (EditBus.editing) {
                         EditToolbar(
                             isSheet = ext == "xlsx",
+                            formatOpen = formatOpen,
+                            onToggleFormat = { formatOpen = !formatOpen },
                             onKeyboard = {
                                 when {
                                     EditBus.cellEditActive -> Unit
@@ -232,6 +258,9 @@ class OfficeActivity : ComponentActivity() {
                                 if (s.isNotEmpty()) EditBus.pasteClipboard(s) else msg = "Clipboard empty"
                             },
                         )
+                        if (formatOpen) FormatPanel(ext,
+                            onExportPdf = { doExportPdf() },
+                            onWordCount = { EditBus.wordCount { wordCountText = it } })
                         if (ext == "xlsx") FormulaBar()
                     }
                     if ((msg.isNotBlank() || EditBus.status.isNotBlank()) && (chromeVisible || EditBus.editing))
@@ -299,6 +328,17 @@ class OfficeActivity : ComponentActivity() {
                     Box(Modifier.width(36.dp).height(4.dp)
                         .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
                 }
+                wordCountText?.let { text ->
+                    DialogueWindow("Word count", text,
+                        onDismiss = { wordCountText = null }) {
+                        Spacer(Modifier.height(14.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            DialogIconAction(GIcon.Check, "OK", tint = T.accent, bold = true) {
+                                wordCountText = null
+                            }
+                        }
+                    }
+                }
                 if (confirmClose) {
                     DialogueWindow("Unsaved changes",
                         "Save your edits before closing? The original is kept once as ${file.name}.bak",
@@ -357,7 +397,9 @@ class OfficeActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun EditToolbar(isSheet: Boolean, onKeyboard: () -> Unit, onSave: () -> Unit,
+    private fun EditToolbar(isSheet: Boolean, formatOpen: Boolean = false,
+                            onToggleFormat: () -> Unit = {},
+                            onKeyboard: () -> Unit, onSave: () -> Unit,
                             onCopy: () -> Unit, onPaste: () -> Unit) {
         val st = EditBus.states
         Hairline()
@@ -367,6 +409,7 @@ class OfficeActivity : ComponentActivity() {
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             ToolIcon(GIcon.Keyboard, "Show keyboard") { onKeyboard() }
+            ToolBtn("Aa", "Format panel", formatOpen) { onToggleFormat() }
             ToolIcon(GIcon.Undo, "Undo") { EditBus.uno(".uno:Undo") }
             ToolIcon(GIcon.Redo, "Redo") { EditBus.uno(".uno:Redo") }
             ToolBtn("B", "Bold", st[".uno:Bold"] == true, TextStyle(fontWeight = FontWeight.Bold)) { EditBus.uno(".uno:Bold") }
@@ -390,6 +433,161 @@ class OfficeActivity : ComponentActivity() {
             EditBus.cancelCellEdit(); EditBus.editing = false
         }
         }
+    }
+
+    // ---- Format panel (v0.9.1 easy packs) ----
+    // UNO argument JSON shapes are the documented LOK/Collabora forms:
+    // FontHeight.Height float, CharFontName.FamilyName string, plain
+    // long color properties (Color/BackColor/BackgroundColor/
+    // CharBackColor), StyleApply Style+FamilyName strings. Commands
+    // whose arg shape could not be verified (cell borders) are not
+    // shipped as fake buttons; see commit notes.
+    private fun unoLong(prop: String, value: Long) =
+        """{"$prop":{"type":"long","value":$value}}"""
+    private fun unoFloat(prop: String, value: Float) =
+        """{"$prop":{"type":"float","value":$value}}"""
+    private fun unoString(prop: String, value: String): String {
+        val esc = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        return """{"$prop":{"type":"string","value":"$esc"}}"""
+    }
+    private fun unoStyle(style: String): String {
+        val esc = style.replace("\\", "\\\\").replace("\"", "\\\"")
+        return """{"Style":{"type":"string","value":"$esc"},""" +
+            """"FamilyName":{"type":"string","value":"ParagraphStyles"}}"""
+    }
+
+    @Composable
+    private fun PanelRow(label: String, content: @Composable RowScope.() -> Unit) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Txt(label, 11, Dim, bold = true, modifier = Modifier.width(64.dp))
+            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically, content = content)
+        }
+    }
+
+    @Composable
+    private fun Swatch(name: String, color: Color, rgb: Long, onPick: (Long) -> Unit) {
+        Box(Modifier.size(48.dp).clickable { onPick(rgb) }
+            .semantics { role = Role.Button; contentDescription = name },
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.size(30.dp).background(color)
+                .border(1.dp, T.outlineStrong))
+        }
+    }
+
+    private val panelColors = listOf(
+        Triple("Black", Color(0xFF000000), 0x000000L),
+        Triple("Red", Color(0xFFD32F2F), 0xD32F2FL),
+        Triple("Blue", Color(0xFF1565C0), 0x1565C0L),
+        Triple("Green", Color(0xFF2E7D32), 0x2E7D32L),
+        Triple("Orange", Color(0xFFEF6C00), 0xEF6C00L),
+        Triple("Purple", Color(0xFF6A1B9A), 0x6A1B9AL),
+        Triple("Gray", Color(0xFF616161), 0x616161L),
+        Triple("White", Color(0xFFFFFFFF), 0xFFFFFFL),
+    )
+    private val highlightColors = listOf(
+        Triple("Yellow highlight", Color(0xFFFFEB3B), 0xFFEB3BL),
+        Triple("Green highlight", Color(0xFFA5D6A7), 0xA5D6A7L),
+        Triple("Cyan highlight", Color(0xFF80DEEA), 0x80DEEAL),
+        Triple("Pink highlight", Color(0xFFF48FB1), 0xF48FB1L),
+        Triple("Orange highlight", Color(0xFFFFCC80), 0xFFCC80L),
+    )
+
+    @Composable
+    private fun FormatPanel(ext: String, onExportPdf: () -> Unit,
+                            onWordCount: () -> Unit) {
+        val st = EditBus.states
+        Column(Modifier.fillMaxWidth().heightIn(max = 264.dp)
+            .verticalScroll(rememberScrollState())) {
+            if (ext == "docx") {
+                PanelRow("Style") {
+                    for ((label, style) in listOf(
+                        "Normal" to "Standard", "H1" to "Heading 1",
+                        "H2" to "Heading 2", "H3" to "Heading 3",
+                        "Title" to "Title", "Quote" to "Quotations")) {
+                        ToolBtn(label, "Style $label") {
+                            EditBus.uno(".uno:StyleApply", unoStyle(style))
+                        }
+                    }
+                }
+            }
+            PanelRow("Size") {
+                for (size in listOf(10, 11, 12, 14, 16, 18, 24, 32)) {
+                    ToolBtn("$size", "Font size $size") {
+                        EditBus.uno(".uno:FontHeight",
+                            unoFloat("FontHeight.Height", size.toFloat()))
+                    }
+                }
+            }
+            PanelRow("Font") {
+                for ((label, family) in listOf(
+                    "Serif" to "Liberation Serif", "Sans" to "Liberation Sans",
+                    "Carlito" to "Carlito", "Caladea" to "Caladea",
+                    "DejaVu" to "DejaVu Sans")) {
+                    ToolBtn(label, "Font $family") {
+                        EditBus.uno(".uno:CharFontName",
+                            unoString("CharFontName.FamilyName", family))
+                    }
+                }
+            }
+            PanelRow("Color") {
+                for ((name, color, rgb) in panelColors) {
+                    Swatch("Text color $name", color, rgb) {
+                        EditBus.uno(".uno:Color", unoLong("Color", it))
+                    }
+                }
+            }
+            if (ext == "docx") {
+                PanelRow("Mark") {
+                    for ((name, color, rgb) in highlightColors) {
+                        Swatch(name, color, rgb) {
+                            EditBus.uno(".uno:BackColor", unoLong("BackColor", it))
+                        }
+                    }
+                    ToolBtn("None", "Remove highlight") {
+                        EditBus.uno(".uno:BackColor", unoLong("BackColor", -1L))
+                    }
+                }
+            }
+            PanelRow("Effect") {
+                ToolBtn("Strike", "Strikethrough",
+                    st[".uno:Strikeout"] == true,
+                    TextStyle(textDecoration = TextDecoration.LineThrough)) {
+                    EditBus.uno(".uno:Strikeout")
+                }
+                ToolBtn("Sup", "Superscript", st[".uno:SuperScript"] == true) {
+                    EditBus.uno(".uno:SuperScript")
+                }
+                ToolBtn("Sub", "Subscript", st[".uno:SubScript"] == true) {
+                    EditBus.uno(".uno:SubScript")
+                }
+                ToolBtn("Clear", "Clear formatting") {
+                    EditBus.uno(".uno:ResetAttributes")
+                }
+            }
+            if (ext == "docx") {
+                PanelRow("Para") {
+                    ToolBtn("Justify", "Justify paragraph",
+                        st[".uno:JustifyPara"] == true) {
+                        EditBus.uno(".uno:JustifyPara")
+                    }
+                    ToolBtn("1.0", "Line spacing 1") { EditBus.uno(".uno:SpacePara1") }
+                    ToolBtn("1.5", "Line spacing 1.5") { EditBus.uno(".uno:SpacePara15") }
+                    ToolBtn("2.0", "Line spacing 2") { EditBus.uno(".uno:SpacePara2") }
+                }
+                PanelRow("Insert") {
+                    ToolBtn("Page break", "Insert page break") {
+                        EditBus.uno(".uno:InsertPageBreak")
+                    }
+                    ToolBtn("Words", "Word count") { onWordCount() }
+                }
+            }
+            PanelRow("File") {
+                ToolBtn("Export PDF", "Export as PDF") { onExportPdf() }
+            }
+        }
+        Hairline()
     }
 
     // Formula bar (v0.9.1): mirror of the shared EditBus draft
