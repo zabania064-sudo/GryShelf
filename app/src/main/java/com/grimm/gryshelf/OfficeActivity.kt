@@ -160,6 +160,15 @@ class OfficeActivity : ComponentActivity() {
                         imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
                     }
                 }
+                // Pending double-tap sync: keyboard stays down until the
+                // target cell confirms and the overlay takes focus, so
+                // nothing can be typed into a stale seed.
+                LaunchedEffect(EditBus.cellEditPendingSync) {
+                    if (EditBus.cellEditPendingSync) {
+                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                        imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+                    }
+                }
                 LaunchedEffect(Unit) {
                     if (intent.getBooleanExtra("edit", false) && editable) {
                         EditBus.editing = true; chromeVisible = true
@@ -383,83 +392,57 @@ class OfficeActivity : ComponentActivity() {
         }
     }
 
-    // Formula bar: the existing reliable cell-entry path, unchanged in
-    // mechanics (String draft synced from cell callbacks, commit =
-    // EditBus.commitCell paste+Enter). Direct-edit fix adds only the
-    // missing edit-mode surface around it: double-tap focuses this field
-    // with a visible caret, X/Back/Esc cancels, check/Enter commits.
+    // Formula bar (v0.9.1): mirror of the shared EditBus draft
+    // (TextFieldValue, caret at end on entry). The in-cell overlay in
+    // OfficePreview is the primary editor on double-tap and takes
+    // keyboard focus; this bar shows the same live draft and is an
+    // alternate entry only when tapped directly (overlay still shows).
+    // Commit mechanics unchanged: EditBus.commitCellEdit -> paste+Enter
+    // on the LOK thread, unchanged draft is a no-op, X/Back/Esc cancel.
     // Engine in-cell edit (mouse count 2) stays unused for sheets: it is
     // the laggy path on device.
     @Composable
     private fun FormulaBar() {
-        var draft by remember { mutableStateOf("") }
-        var editingDraft by remember { mutableStateOf(false) }
         val focusRequester = remember { FocusRequester() }
         val focusManager = LocalFocusManager.current
-        // Seed = draft, mirror, and dirty-baseline move together, always.
-        fun seed(value: String) {
-            draft = value
-            EditBus.cellDraftMirror = value
-            EditBus.cellSeedMirror = value
-            EditBus.cellDraftDirty = false
-            editingDraft = false
-        }
         fun commit() {
             // No commit until the target cell's address+formula sync is
             // confirmed; an unchanged draft commits as a no-op inside
             // EditBus (no paste+Enter, no dirty flag).
             if (EditBus.cellEditPendingSync) return
             EditBus.commitCellEdit()
-            seed(EditBus.cellFormula)
             focusManager.clearFocus()
         }
         fun cancel() {
             EditBus.cancelCellEdit()
-            seed(EditBus.cellFormula)
             focusManager.clearFocus()
         }
-        // Address sync must never wipe a draft the user is typing, and
-        // must not seed at all while a double-tap target is still syncing
-        // (its formula may not have arrived yet: stale-seed race).
-        LaunchedEffect(EditBus.cellAddress) {
-            if (!EditBus.cellEditPendingSync &&
-                !(EditBus.cellEditActive && EditBus.cellDraftDirty)) {
-                seed(EditBus.cellFormula)
-            }
-        }
-        LaunchedEffect(EditBus.cellFormula) {
-            if (!editingDraft && !EditBus.cellEditPendingSync) seed(EditBus.cellFormula)
-        }
-        // Edit entry: while sync is pending, clear any stale draft and
-        // keep the keyboard down; on sync confirmation this re-fires,
-        // seeds from the target cell, and takes focus.
-        LaunchedEffect(EditBus.cellEditTick) {
-            if (EditBus.cellEditTick > 0 && EditBus.cellEditActive) {
-                if (EditBus.cellEditPendingSync) {
-                    seed("")
-                    return@LaunchedEffect
-                }
-                if (!editingDraft) seed(EditBus.cellFormula)
-                repeat(8) {
-                    try { focusRequester.requestFocus(); return@LaunchedEffect }
-                    catch (_: Throwable) { kotlinx.coroutines.delay(80) }
+        // Focus fallback only: if the overlay cannot be placed (no cell
+        // rect yet), this bar takes focus after a grace delay so the
+        // keyboard still opens; when the rect arrives the overlay
+        // effect steals focus back with the shared caret intact.
+        LaunchedEffect(EditBus.cellEditTick, EditBus.cellEditActive,
+            EditBus.cellEditPendingSync, EditBus.cellRect) {
+            if (EditBus.cellEditActive && !EditBus.cellEditPendingSync &&
+                EditBus.cellEditFocusOverlay && EditBus.cellRect == null) {
+                kotlinx.coroutines.delay(350)
+                if (EditBus.cellEditActive && !EditBus.cellEditPendingSync &&
+                    EditBus.cellRect == null) {
+                    repeat(8) {
+                        try { focusRequester.requestFocus(); return@LaunchedEffect }
+                        catch (_: Throwable) { kotlinx.coroutines.delay(80) }
+                    }
                 }
             }
         }
-        LaunchedEffect(EditBus.cellEditCancelTick) {
-            if (EditBus.cellEditCancelTick > 0) {
-                seed(if (EditBus.cellEditPendingSync) "" else EditBus.cellFormula)
-                if (!EditBus.cellEditActive) focusManager.clearFocus()
-            }
-        }
-        LaunchedEffect(EditBus.cellEditCommitTick) {
-            if (EditBus.cellEditCommitTick > 0) {
-                // Canvas/Save/sheet-switch commit: drop the old draft so
-                // the next cell seeds clean, never stale. During a pending
-                // double-tap sync the draft stays cleared, not reseeded
-                // from the previous cell.
-                seed(if (EditBus.cellEditPendingSync) "" else EditBus.cellFormula)
-                if (!EditBus.cellEditActive) focusManager.clearFocus()
+        // Commit/cancel from any surface (overlay Done, canvas tap-away,
+        // Save, sheet switch, Back) drops focus here too, so the IME
+        // cannot linger on a dead draft. A fresh edit begun in the same
+        // pass (double-tap) keeps its focus: active check guards that.
+        LaunchedEffect(EditBus.cellEditCancelTick, EditBus.cellEditCommitTick) {
+            if ((EditBus.cellEditCancelTick > 0 || EditBus.cellEditCommitTick > 0) &&
+                !EditBus.cellEditActive) {
+                focusManager.clearFocus()
             }
         }
         Row(Modifier.fillMaxWidth(),
@@ -468,16 +451,16 @@ class OfficeActivity : ComponentActivity() {
             Txt(EditBus.cellAddress.ifBlank { "Cell" }, 13, T.text, bold = true)
             Txt("fx", 15, Dim)
             BasicTextField(
-                value = draft,
-                onValueChange = {
-                    draft = it; editingDraft = true
-                    EditBus.cellDraftMirror = it
-                    EditBus.cellDraftDirty = it != EditBus.cellSeedMirror
-                    if (!EditBus.cellEditActive) EditBus.beginCellEdit()
-                },
+                value = EditBus.cellDraftValue,
+                onValueChange = { EditBus.updateCellDraft(it, viaFormula = true) },
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                     .focusRequester(focusRequester)
-                    .onFocusChanged { if (it.isFocused && !EditBus.cellEditActive) EditBus.beginCellEdit() }
+                    .onFocusChanged {
+                        if (it.isFocused && !EditBus.cellEditActive &&
+                            !EditBus.cellEditPendingSync) {
+                            EditBus.beginCellEdit(viaFormula = true)
+                        }
+                    }
                     .onPreviewKeyEvent { ev ->
                         if (ev.key == Key.Escape) { cancel(); true } else false
                     }
@@ -486,8 +469,8 @@ class OfficeActivity : ComponentActivity() {
                 textStyle = TextStyle(color = T.text, fontSize = Tok.formulaText.sp),
                 cursorBrush = SolidColor(T.accent),
                 singleLine = true,
-                // No typing into a half-synced target cell.
-                readOnly = EditBus.cellEditPendingSync,
+                // No focus, no typing into a half-synced target cell.
+                enabled = !EditBus.cellEditPendingSync,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { commit() }),
             )
@@ -497,7 +480,7 @@ class OfficeActivity : ComponentActivity() {
                     tint = T.accent) { commit() }
             } else {
                 IconAction(GIcon.Check, "Set", caption = false,
-                    tint = if (editingDraft) T.accent else T.text2) { commit() }
+                    tint = if (EditBus.cellDraftDirty) T.accent else T.text2) { commit() }
             }
         }
         Hairline()

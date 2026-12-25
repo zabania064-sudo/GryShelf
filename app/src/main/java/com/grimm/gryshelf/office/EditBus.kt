@@ -5,6 +5,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
@@ -42,23 +44,62 @@ object EditBus {
     var docReady by mutableStateOf(false)
     var format: OfficeFormat? = null
     // Phase A sheet cell-edit mode (v0.9.0): double-tap opens the surface
-    // editor (formula-bar edit mode, check/X) instead of engine in-cell
-    // edit, which was the laggy path on device. Ticks let OfficeActivity /
-    // canvas ask FormulaBar to focus, commit, or cancel without owning
-    // its draft. cellDraftMirror is a plain var (no recomposition per
-    // keystroke) so a canvas tap can commit synchronously, in LOK-queue
-    // order, before the tap selects the next cell.
+    // editor instead of engine in-cell edit, which was the laggy path on
+    // device. v0.9.1: the editor is an in-cell overlay (OfficePreview)
+    // over the active cell showing the live draft; the formula bar is a
+    // mirror of the same draft. Single source of truth is one shared
+    // TextFieldValue (text + selection) here in EditBus: editing either
+    // surface updates both, no second draft String to diverge. Ticks let
+    // the canvas/activity signal entry, commit, and cancel. The plain
+    // mirrors below stay in lockstep with cellDraftValue (updated only
+    // in seedCellDraft/updateCellDraft) so a canvas tap can commit
+    // synchronously, in LOK-queue order, before it selects the next cell.
     var cellEditActive by mutableStateOf(false)
     var cellEditTick by mutableIntStateOf(0)
     var cellEditCancelTick by mutableIntStateOf(0)
     var cellEditCommitTick by mutableIntStateOf(0)
     var cellEditEndTick by mutableIntStateOf(0)
+    var cellDraftValue by mutableStateOf(TextFieldValue(""))
+    // Entry source for focus: double-tap / keyboard button focus the
+    // in-cell overlay; a direct formula-bar tap keeps focus there (the
+    // overlay still shows and mirrors). Set only when an edit begins,
+    // so tapping the other surface mid-edit never fights for focus.
+    var cellEditFocusOverlay by mutableStateOf(false)
     var cellDraftMirror: String = ""
     // Seed the draft started from + whether the user actually changed it.
     // An unchanged draft must never commit (paste+Enter would move the
     // selection and mark the document dirty for a no-op tap-away).
     var cellSeedMirror: String = ""
     var cellDraftDirty: Boolean = false
+
+    // Seed = draft, mirrors, and dirty-baseline move together, always.
+    // Caret lands at END (Excel double-tap behavior): typing appends,
+    // Backspace deletes the last character. A plain-String field seeded
+    // the caret at 0, which read as "won't delete or overwrite" (the
+    // v0.9.0 phone verdict this fixes).
+    fun seedCellDraft(value: String) {
+        cellDraftValue = TextFieldValue(value, TextRange(value.length))
+        cellDraftMirror = value
+        cellSeedMirror = value
+        cellDraftDirty = false
+    }
+
+    // Every keystroke/selection change from either surface lands here.
+    // Typing while no edit is open (formula-bar entry) begins one,
+    // preserving the already-typed value; the seed baseline stays the
+    // cell formula the draft started from. No typing into a half-synced
+    // double-tap target: pending-sync drops updates entirely.
+    fun updateCellDraft(value: TextFieldValue, viaFormula: Boolean = false) {
+        if (cellEditPendingSync) return
+        if (!cellEditActive) {
+            cellEditActive = true
+            cellEditFocusOverlay = !viaFormula
+            cellEditTick++
+        }
+        cellDraftValue = value
+        cellDraftMirror = value.text
+        cellDraftDirty = value.text != cellSeedMirror
+    }
     // Double-tap on a new cell posts the selecting mouse event, then the
     // target address/formula arrive via callbacks. Until both have synced
     // (seq advanced past the snapshot taken at begin), the draft must not
@@ -90,26 +131,37 @@ object EditBus {
         invalidateTick = 0; tapTick = 0; lastInvalidate = null
         cellEditActive = false; cellEditTick = 0
         cellEditCancelTick = 0; cellEditCommitTick = 0; cellEditEndTick = 0
-        cellDraftMirror = ""; cellSeedMirror = ""; cellDraftDirty = false
+        cellEditFocusOverlay = false
+        seedCellDraft("")
         cellEditPendingSync = false
         addressCallbackSeq = 0; formulaCallbackSeq = 0
         pendingAddressSeq = 0; pendingFormulaSeq = 0
     }
 
-    fun beginCellEdit(awaitingSync: Boolean = false) {
+    fun beginCellEdit(awaitingSync: Boolean = false, viaFormula: Boolean = false) {
+        // Never reseed over a live draft: every real entry path begins
+        // from inactive (double-tap commits any prior draft first).
+        if (cellEditActive) return
         cellEditActive = true
+        cellEditFocusOverlay = !viaFormula
         cellEditPendingSync = awaitingSync
         pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSyncRunnable = null
         if (awaitingSync) {
+            // Clear any stale draft; the overlay shows a loading rect
+            // and the keyboard stays down until sync confirms, so no
+            // typing can land in the previous cell's seed.
+            seedCellDraft("")
             pendingAddressSeq = addressCallbackSeq
             pendingFormulaSeq = formulaCallbackSeq
             val timeout = Runnable { confirmCellEditSync("timeout") }
             pendingSyncRunnable = timeout
             mainHandler.postDelayed(timeout, 600)
+        } else {
+            seedCellDraft(cellFormula)
         }
         cellEditTick++
-        BgLog.log("edit", "beginCellEdit addr=$cellAddress awaitingSync=$awaitingSync")
+        BgLog.log("edit", "beginCellEdit addr=$cellAddress awaitingSync=$awaitingSync viaFormula=$viaFormula")
     }
     private fun maybeConfirmCellEditSync() {
         if (cellEditPendingSync &&
@@ -123,8 +175,9 @@ object EditBus {
         pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSyncRunnable = null
         cellEditPendingSync = false
-        // Re-fire the tick so FormulaBar seeds from the now-synced
-        // address+formula and takes keyboard focus.
+        // Seed from the now-synced target cell, caret at end, then
+        // re-fire the tick so the overlay takes keyboard focus.
+        seedCellDraft(cellFormula)
         cellEditTick++
         BgLog.log("edit", "cellEdit sync confirmed ($how) addr=$cellAddress")
     }
@@ -144,7 +197,11 @@ object EditBus {
         pendingSyncRunnable = null
         cellEditActive = false
         cellEditPendingSync = false
-        cellDraftDirty = false
+        cellEditFocusOverlay = false
+        // Draft mirror back to the cell's synced formula: cancel shows
+        // the original value; commit shows it until the Enter move-down
+        // callbacks seed the next cell. Never a stale typed draft.
+        seedCellDraft(cellFormula)
         cellEditEndTick++
         if (commitDraft) cellEditCommitTick++ else cellEditCancelTick++
         BgLog.log("edit", "endCellEdit commit=$commitDraft applied=$shouldCommit")
@@ -270,13 +327,30 @@ object EditBus {
             // cell's sync has actually arrived.
             Document.CALLBACK_CELL_FORMULA -> {
                 formulaCallbackSeq++
-                if (p != cellFormula) cellFormula = p
+                if (p != cellFormula) {
+                    cellFormula = p
+                    // Keep the shared draft synced to the selected cell
+                    // when idle, but never wipe a draft being typed and
+                    // never seed mid pending-sync (confirm seeds once
+                    // address+formula have both arrived).
+                    if (!cellEditPendingSync && !(cellEditActive && cellDraftDirty)) {
+                        seedCellDraft(cellFormula)
+                    }
+                }
                 maybeConfirmCellEditSync()
             }
             Document.CALLBACK_CELL_ADDRESS -> {
                 addressCallbackSeq++
                 val addr = p.trim()
-                if (addr != cellAddress) cellAddress = addr
+                if (addr != cellAddress) {
+                    cellAddress = addr
+                    // Selection moved: reseed even if the new cell's
+                    // formula string equals the old one's. Same guards
+                    // as formula sync above.
+                    if (!cellEditPendingSync && !(cellEditActive && cellDraftDirty)) {
+                        seedCellDraft(cellFormula)
+                    }
+                }
                 maybeConfirmCellEditSync()
             }
             Document.CALLBACK_STATE_CHANGED -> {
@@ -438,6 +512,7 @@ object EditBus {
             // under a dirty draft.
             if (cellEditPendingSync || (cellEditActive && cellDraftDirty)) return@post
             cellFormula = text
+            seedCellDraft(text)
             BgLog.log("edit", "cellFormula fallback len=${text.length} addr=$cellAddress")
         }
     }

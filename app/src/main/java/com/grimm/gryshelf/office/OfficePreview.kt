@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,6 +42,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -67,6 +71,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -76,16 +82,27 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -1082,6 +1099,32 @@ private fun OfficePartSurface(
         val drawOrder = remember(sharpFrames) { sharpFrames.sortedBy { it.tile.rasterScale } }
         val loading = if (isContinuous) drawOrder.isEmpty() else rendered == null
         val tapTracker = remember { TapTracker() }
+        // Cell overlay editor pan (v0.9.1): on edit entry, if the cell
+        // is off-viewport or under the IME (imePadding already shrinks
+        // this Box above the keyboard, so below-viewport = under IME),
+        // pan the origin so the whole cell sits inside with a margin.
+        // Restore is not required; mid-edit scrolling never re-pans.
+        fun ensureCellVisible(layout: IntRect) {
+            val visW = viewport.width / scale
+            val visH = viewport.height / scale
+            val margin = with(density) { 12.dp.toPx() } / scale
+            var nx = origin.x
+            var ny = origin.y
+            if (layout.width >= visW || layout.left < origin.x + margin) {
+                nx = layout.left - margin
+            } else if (layout.right > origin.x + visW - margin) {
+                nx = layout.right - visW + margin
+            }
+            if (layout.height >= visH || layout.top < origin.y + margin) {
+                ny = layout.top - margin
+            } else if (layout.bottom > origin.y + visH - margin) {
+                ny = layout.bottom - visH + margin
+            }
+            val clamped = clampOrigin(Offset(nx, ny), scale)
+            if (clamped != viewportState.value.origin) {
+                viewportState.value = viewportState.value.copy(origin = clamped)
+            }
+        }
         Canvas(
             Modifier.fillMaxSize()
                 .pointerInput(documentSize, viewport, baseScale) {
@@ -1237,6 +1280,152 @@ private fun OfficePartSurface(
         }
         if (loading) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             OfficeLoadingIndicator(colors.accent)
+        }
+        // In-cell overlay editor (v0.9.1): same Box as the Canvas,
+        // same docToLayout + scale/origin/contentOffset transform as
+        // the cell stroke, so it tracks the cell through zoom/scroll.
+        // The engine stays out of edit mode until commit (paste+Enter);
+        // the opaque overlay covers the stale rendered value with the
+        // live shared draft, formula bar mirroring it.
+        if (isWorkbook && EditBus.editing && EditBus.cellEditActive) {
+            val layout = EditBus.cellRect?.let { document.docToLayout(it) }
+            if (layout != null) {
+                CellOverlayEditor(
+                    layout = layout,
+                    scale = scale,
+                    origin = origin,
+                    contentOffset = contentOffset(scale),
+                    viewportPx = IntSize(constraints.maxWidth, constraints.maxHeight),
+                    gutter = gutter,
+                    zoom = zoom,
+                    onEnsureVisible = { ensureCellVisible(layout) },
+                )
+            }
+        }
+    }
+}
+
+// In-cell overlay editor (v0.9.1, CELL-OVERLAY-EDITOR-SPEC): one
+// BasicTextField drawn exactly over the active cell, bound to the
+// shared EditBus TextFieldValue (caret at end on entry, select-all /
+// Backspace are standard field semantics). No engine round-trip per
+// keystroke, no tile repaint until commit. Single-line v1: long text
+// grows the editor rightward past the cell width (Excel behavior),
+// capped at the visible width minus gutter, then scrolls inside.
+@Composable
+private fun CellOverlayEditor(
+    layout: IntRect,
+    scale: Float,
+    origin: Offset,
+    contentOffset: Offset,
+    viewportPx: IntSize,
+    gutter: IntSize,
+    zoom: Float,
+    onEnsureVisible: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val focusRequester = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    val textMeasurer = rememberTextMeasurer()
+    val pending = EditBus.cellEditPendingSync
+    val draft = EditBus.cellDraftValue
+
+    // Pan once per entry / sync-confirm so the cell sits above the IME;
+    // keyed on the entry tick only, so scrolling mid-edit never snaps.
+    LaunchedEffect(EditBus.cellEditTick) {
+        if (EditBus.cellEditActive && !EditBus.cellEditPendingSync) onEnsureVisible()
+    }
+    // Overlay owns the keyboard on double-tap entry. Formula-bar entry
+    // (cellEditFocusOverlay=false) keeps focus there; tapping either
+    // surface mid-edit moves focus naturally, this effect does not
+    // re-fire and never steals it back.
+    LaunchedEffect(EditBus.cellEditTick, pending) {
+        if (EditBus.cellEditActive && !pending && EditBus.cellEditFocusOverlay) {
+            repeat(8) {
+                try { focusRequester.requestFocus(); return@LaunchedEffect }
+                catch (_: Throwable) { delay(80) }
+            }
+        }
+    }
+
+    val topLeft = (Offset(layout.left.toFloat(), layout.top.toFloat()) - origin) *
+        scale + contentOffset
+    val cellWidthPx = layout.width * scale
+    val cellHeightPx = layout.height * scale
+    val fontSize = (14f * zoom).coerceIn(12f, 20f).sp
+    val textStyle = TextStyle(color = Color(0xFF1A1A1A), fontSize = fontSize)
+    val minHeightPx = with(density) { 36.dp.toPx() }
+    val heightPx = maxOf(cellHeightPx, minHeightPx)
+        .coerceAtMost((viewportPx.height - gutter.height).toFloat()
+            .coerceAtLeast(minHeightPx))
+    val widthPx = if (pending) {
+        maxOf(cellWidthPx, minHeightPx)
+    } else {
+        val textWidthPx = textMeasurer.measure(
+            AnnotatedString(draft.text), textStyle, maxLines = 1, softWrap = false,
+        ).size.width.toFloat()
+        val paddingPx = with(density) { 12.dp.toPx() }
+        val capPx = (viewportPx.width - maxOf(topLeft.x, gutter.width.toFloat()) -
+            with(density) { 4.dp.toPx() })
+            .coerceAtLeast(with(density) { 48.dp.toPx() })
+        maxOf(cellWidthPx, textWidthPx + paddingPx).coerceAtMost(capPx)
+    }
+
+    fun commit() {
+        if (EditBus.cellEditPendingSync) return
+        EditBus.commitCellEdit()
+        focusManager.clearFocus()
+    }
+    fun cancel() {
+        EditBus.cancelCellEdit()
+        focusManager.clearFocus()
+    }
+
+    Box(
+        Modifier
+            .offset { IntOffset(topLeft.x.roundToInt(), topLeft.y.roundToInt()) }
+            .size(with(density) { widthPx.toDp() }, with(density) { heightPx.toDp() })
+            .background(Color.White)
+            .border(2.dp, CaretBlue),
+    ) {
+        if (pending) {
+            // Target cell not synced yet: cover the rect with a loading
+            // state, no field, no focus, keyboard down. The seeded
+            // draft appears only after address+formula confirm.
+            Box(
+                Modifier.fillMaxSize()
+                    .semantics { contentDescription = "Loading cell" },
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    Modifier.size(18.dp), color = CaretBlue, strokeWidth = 2.dp)
+            }
+        } else {
+            BasicTextField(
+                value = draft,
+                onValueChange = { EditBus.updateCellDraft(it) },
+                modifier = Modifier.fillMaxSize()
+                    .focusRequester(focusRequester)
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) false
+                        else when (ev.key) {
+                            Key.Escape -> { cancel(); true }
+                            Key.Enter, Key.NumPadEnter -> { commit(); true }
+                            else -> false
+                        }
+                    }
+                    .padding(horizontal = 4.dp)
+                    .semantics { contentDescription = "Cell editor" },
+                textStyle = textStyle,
+                cursorBrush = SolidColor(CaretBlue),
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { commit() }),
+                decorationBox = { inner ->
+                    Box(Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.CenterStart) { inner() }
+                },
+            )
         }
     }
 }
