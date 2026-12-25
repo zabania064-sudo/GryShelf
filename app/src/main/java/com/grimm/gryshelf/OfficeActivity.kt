@@ -26,6 +26,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.graphics.Color
@@ -88,6 +98,9 @@ class OfficeActivity : ComponentActivity() {
                     if (EditBus.dirty) confirmClose = true else closeOffice()
                 }
                 fun doSave(thenClose: Boolean) {
+                    // Save must not bypass a pending cell draft: commit it
+                    // first; LOK-queue order puts paste+Enter before saveAs.
+                    EditBus.commitCellEdit()
                     val temp = File(cacheDir, "edit-save.$ext")
                     EditBus.saveTo(temp, ext) { ok, err ->
                         if (!ok) { msg = err; BgLog.log(this@OfficeActivity, "edit", "save failed"); return@saveTo }
@@ -99,7 +112,7 @@ class OfficeActivity : ComponentActivity() {
                             temp.copyTo(staging, overwrite = true)
                             check(staging.length() == temp.length() && staging.length() > 0) { "staging size mismatch" }
                             check(staging.renameTo(file)) { "atomic rename failed" }
-                            EditBus.dirty = false
+                            EditBus.markSaved()
                             msg = "Saved"
                             BgLog.log(this@OfficeActivity, "edit", "save ok")
                             if (thenClose) closeOffice()
@@ -118,9 +131,16 @@ class OfficeActivity : ComponentActivity() {
                     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                     imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
                 }
-                LaunchedEffect(EditBus.editing, EditBus.tapTick, EditBus.docReady, docInput) {
-                    if (EditBus.editing && EditBus.docReady) {
+                LaunchedEffect(EditBus.editing, EditBus.tapTick, EditBus.docReady, docInput, EditBus.cellEditActive) {
+                    // Sheets: keyboard belongs to the cell edit surface
+                    // only. Never steal focus back to the document input
+                    // (that reroutes typing into engine in-cell edit),
+                    // least of all right after a cell edit ends.
+                    if (ext != "xlsx" && EditBus.editing && EditBus.docReady && !EditBus.cellEditActive) {
                         repeat(12) {
+                            // Cell-edit mode owns the keyboard; never steal
+                            // focus back to the document input mid-edit.
+                            if (EditBus.cellEditActive) return@LaunchedEffect
                             if (imeFocused) { requestIme(); return@LaunchedEffect }
                             requestIme()
                             kotlinx.coroutines.delay(150)
@@ -134,18 +154,28 @@ class OfficeActivity : ComponentActivity() {
                         imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
                     }
                 }
+                LaunchedEffect(EditBus.cellEditEndTick) {
+                    if (EditBus.cellEditEndTick > 0 && !EditBus.cellEditActive) {
+                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                        imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+                    }
+                }
                 LaunchedEffect(Unit) {
                     if (intent.getBooleanExtra("edit", false) && editable) {
                         EditBus.editing = true; chromeVisible = true
                     }
                 }
-                BackHandler { requestClose() }
+                BackHandler {
+                    if (EditBus.cellEditActive) EditBus.cancelCellEdit() else requestClose()
+                }
                 Box(Modifier.fillMaxSize().background(T.bg)) {
                 Column(Modifier.fillMaxSize().imePadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
                     if (chromeVisible || EditBus.editing) Row(
                         Modifier.padding(vertical = 6.dp),
                         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        IconBtn(GIcon.Back, "Return") { requestClose() }
+                        IconBtn(GIcon.Back, "Return") {
+                            EditBus.cancelCellEdit(); requestClose()
+                        }
                         Spacer(Modifier.width(2.dp))
                         Column(Modifier.weight(1f)) {
                             Txt(title + if (EditBus.dirty) " •" else "", Tok.editorTitle, Paper, bold = true, maxLines = 1)
@@ -169,7 +199,13 @@ class OfficeActivity : ComponentActivity() {
                     if (EditBus.editing) {
                         EditToolbar(
                             isSheet = ext == "xlsx",
-                            onKeyboard = { requestIme() },
+                            onKeyboard = {
+                                when {
+                                    EditBus.cellEditActive -> Unit
+                                    ext == "xlsx" -> EditBus.beginCellEdit()
+                                    else -> requestIme()
+                                }
+                            },
                             onSave = { doSave(false) },
                             onCopy = {
                                 EditBus.copySelection { s ->
@@ -228,7 +264,7 @@ class OfficeActivity : ComponentActivity() {
                     // callbacks into document commands. No sentinel text,
                     // no composition gate. XLSX formula bar above is kept
                     // as its own field for cell value/formula entry.
-                    if (EditBus.editing) {
+                    if (EditBus.editing && ext != "xlsx") {
                         AndroidView(
                             factory = { ctx ->
                                 DocInputView(ctx).also { view ->
@@ -263,7 +299,7 @@ class OfficeActivity : ComponentActivity() {
                             DialogIconAction(GIcon.Close, "Cancel") { confirmClose = false }
                             Spacer(Modifier.width(10.dp))
                             DialogIconAction(GIcon.Trash, "Discard", tint = T.danger) {
-                                confirmClose = false; EditBus.dirty = false; closeOffice()
+                                confirmClose = false; EditBus.markClean(); closeOffice()
                             }
                             Spacer(Modifier.width(10.dp))
                             DialogIconAction(GIcon.Save, "Save", tint = T.accent, bold = true) {
@@ -341,16 +377,91 @@ class OfficeActivity : ComponentActivity() {
             ToolIcon(GIcon.Backspace, "Backspace") { EditBus.key(EditBus.KEY_BACKSPACE, 0) }
             ToolIcon(GIcon.Enter, "Enter") { EditBus.key(EditBus.KEY_RETURN, 0) }
         }
-        IconAction(GIcon.Check, "Done", tint = T.accent) { EditBus.editing = false }
+        IconAction(GIcon.Check, "Done", tint = T.accent) {
+            EditBus.cancelCellEdit(); EditBus.editing = false
+        }
         }
     }
 
+    // Formula bar: the existing reliable cell-entry path, unchanged in
+    // mechanics (String draft synced from cell callbacks, commit =
+    // EditBus.commitCell paste+Enter). Direct-edit fix adds only the
+    // missing edit-mode surface around it: double-tap focuses this field
+    // with a visible caret, X/Back/Esc cancels, check/Enter commits.
+    // Engine in-cell edit (mouse count 2) stays unused for sheets: it is
+    // the laggy path on device.
     @Composable
     private fun FormulaBar() {
         var draft by remember { mutableStateOf("") }
         var editingDraft by remember { mutableStateOf(false) }
-        LaunchedEffect(EditBus.cellAddress) { editingDraft = false; draft = EditBus.cellFormula }
-        LaunchedEffect(EditBus.cellFormula) { if (!editingDraft) draft = EditBus.cellFormula }
+        val focusRequester = remember { FocusRequester() }
+        val focusManager = LocalFocusManager.current
+        // Seed = draft, mirror, and dirty-baseline move together, always.
+        fun seed(value: String) {
+            draft = value
+            EditBus.cellDraftMirror = value
+            EditBus.cellSeedMirror = value
+            EditBus.cellDraftDirty = false
+            editingDraft = false
+        }
+        fun commit() {
+            // No commit until the target cell's address+formula sync is
+            // confirmed; an unchanged draft commits as a no-op inside
+            // EditBus (no paste+Enter, no dirty flag).
+            if (EditBus.cellEditPendingSync) return
+            EditBus.commitCellEdit()
+            seed(EditBus.cellFormula)
+            focusManager.clearFocus()
+        }
+        fun cancel() {
+            EditBus.cancelCellEdit()
+            seed(EditBus.cellFormula)
+            focusManager.clearFocus()
+        }
+        // Address sync must never wipe a draft the user is typing, and
+        // must not seed at all while a double-tap target is still syncing
+        // (its formula may not have arrived yet: stale-seed race).
+        LaunchedEffect(EditBus.cellAddress) {
+            if (!EditBus.cellEditPendingSync &&
+                !(EditBus.cellEditActive && EditBus.cellDraftDirty)) {
+                seed(EditBus.cellFormula)
+            }
+        }
+        LaunchedEffect(EditBus.cellFormula) {
+            if (!editingDraft && !EditBus.cellEditPendingSync) seed(EditBus.cellFormula)
+        }
+        // Edit entry: while sync is pending, clear any stale draft and
+        // keep the keyboard down; on sync confirmation this re-fires,
+        // seeds from the target cell, and takes focus.
+        LaunchedEffect(EditBus.cellEditTick) {
+            if (EditBus.cellEditTick > 0 && EditBus.cellEditActive) {
+                if (EditBus.cellEditPendingSync) {
+                    seed("")
+                    return@LaunchedEffect
+                }
+                if (!editingDraft) seed(EditBus.cellFormula)
+                repeat(8) {
+                    try { focusRequester.requestFocus(); return@LaunchedEffect }
+                    catch (_: Throwable) { kotlinx.coroutines.delay(80) }
+                }
+            }
+        }
+        LaunchedEffect(EditBus.cellEditCancelTick) {
+            if (EditBus.cellEditCancelTick > 0) {
+                seed(if (EditBus.cellEditPendingSync) "" else EditBus.cellFormula)
+                if (!EditBus.cellEditActive) focusManager.clearFocus()
+            }
+        }
+        LaunchedEffect(EditBus.cellEditCommitTick) {
+            if (EditBus.cellEditCommitTick > 0) {
+                // Canvas/Save/sheet-switch commit: drop the old draft so
+                // the next cell seeds clean, never stale. During a pending
+                // double-tap sync the draft stays cleared, not reseeded
+                // from the previous cell.
+                seed(if (EditBus.cellEditPendingSync) "" else EditBus.cellFormula)
+                if (!EditBus.cellEditActive) focusManager.clearFocus()
+            }
+        }
         Row(Modifier.fillMaxWidth(),
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -358,17 +469,35 @@ class OfficeActivity : ComponentActivity() {
             Txt("fx", 15, Dim)
             BasicTextField(
                 value = draft,
-                onValueChange = { draft = it; editingDraft = true },
-                modifier = Modifier.weight(1f).heightIn(min = 40.dp)
+                onValueChange = {
+                    draft = it; editingDraft = true
+                    EditBus.cellDraftMirror = it
+                    EditBus.cellDraftDirty = it != EditBus.cellSeedMirror
+                    if (!EditBus.cellEditActive) EditBus.beginCellEdit()
+                },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                    .focusRequester(focusRequester)
+                    .onFocusChanged { if (it.isFocused && !EditBus.cellEditActive) EditBus.beginCellEdit() }
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.key == Key.Escape) { cancel(); true } else false
+                    }
                     .padding(vertical = 10.dp)
                     .semantics { contentDescription = "Cell value or formula" },
                 textStyle = TextStyle(color = T.text, fontSize = Tok.formulaText.sp),
-                cursorBrush = SolidColor(T.text),
+                cursorBrush = SolidColor(T.accent),
                 singleLine = true,
+                // No typing into a half-synced target cell.
+                readOnly = EditBus.cellEditPendingSync,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { commit() }),
             )
-            IconAction(GIcon.Check, "Set",
-                tint = if (editingDraft) T.accent else T.text2) {
-                EditBus.commitCell(draft); editingDraft = false
+            if (EditBus.cellEditActive) {
+                IconAction(GIcon.Close, "Cancel cell edit", caption = false) { cancel() }
+                IconAction(GIcon.Check, "Commit cell", caption = false,
+                    tint = T.accent) { commit() }
+            } else {
+                IconAction(GIcon.Check, "Set", caption = false,
+                    tint = if (editingDraft) T.accent else T.text2) { commit() }
             }
         }
         Hairline()
@@ -383,3 +512,4 @@ class OfficeActivity : ComponentActivity() {
     }
     override fun onDestroy() { super.onDestroy() }
 }
+

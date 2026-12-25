@@ -19,6 +19,13 @@ import org.libreoffice.kit.Document
 object EditBus {
     var editing by mutableStateOf(false)
     var dirty by mutableStateOf(false)
+    // Undo-to-saved must clear the dirty star: ModifiedStatus callback does
+    // not fire reliably on Undo, so track edit depth vs saved depth.
+    private var editDepth = 0
+    private var savedDepth = 0
+    fun markDirty() { editDepth++; dirty = editDepth != savedDepth }
+    fun markSaved() { savedDepth = editDepth; dirty = false }
+    fun markClean() { editDepth = 0; savedDepth = 0; dirty = false }
     var saving by mutableStateOf(false)
     var status by mutableStateOf("")
     // toolbar state from CALLBACK_STATE_CHANGED (.uno:Bold=true etc)
@@ -34,6 +41,36 @@ object EditBus {
     var selectionRects by mutableStateOf<List<IntRect>>(emptyList())
     var docReady by mutableStateOf(false)
     var format: OfficeFormat? = null
+    // Phase A sheet cell-edit mode (v0.9.0): double-tap opens the surface
+    // editor (formula-bar edit mode, check/X) instead of engine in-cell
+    // edit, which was the laggy path on device. Ticks let OfficeActivity /
+    // canvas ask FormulaBar to focus, commit, or cancel without owning
+    // its draft. cellDraftMirror is a plain var (no recomposition per
+    // keystroke) so a canvas tap can commit synchronously, in LOK-queue
+    // order, before the tap selects the next cell.
+    var cellEditActive by mutableStateOf(false)
+    var cellEditTick by mutableIntStateOf(0)
+    var cellEditCancelTick by mutableIntStateOf(0)
+    var cellEditCommitTick by mutableIntStateOf(0)
+    var cellEditEndTick by mutableIntStateOf(0)
+    var cellDraftMirror: String = ""
+    // Seed the draft started from + whether the user actually changed it.
+    // An unchanged draft must never commit (paste+Enter would move the
+    // selection and mark the document dirty for a no-op tap-away).
+    var cellSeedMirror: String = ""
+    var cellDraftDirty: Boolean = false
+    // Double-tap on a new cell posts the selecting mouse event, then the
+    // target address/formula arrive via callbacks. Until both have synced
+    // (seq advanced past the snapshot taken at begin), the draft must not
+    // seed from the previous cell and must not commit. A timeout covers
+    // double-tap on the already-selected cell, where the engine may send
+    // no fresh callbacks at all.
+    var cellEditPendingSync by mutableStateOf(false)
+    private var addressCallbackSeq = 0
+    private var formulaCallbackSeq = 0
+    private var pendingAddressSeq = 0
+    private var pendingFormulaSeq = 0
+    private var pendingSyncRunnable: Runnable? = null
 
     internal var document: OfficeDocument? = null
     internal var layoutToDoc: ((Offset) -> IntOffset?)? = null
@@ -41,13 +78,80 @@ object EditBus {
 
     fun reset() {
         mainHandler.removeCallbacks(pendingRunnable); pendingReason = null
-        editing = false; dirty = false; saving = false; status = ""
+        pendingSince = 0L
+        mainHandler.removeCallbacks(coalesceRunnable); coalescePending = false
+        lastTickAt = 0L
+        pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSyncRunnable = null
+        editing = false; markClean(); saving = false; status = ""
         states = emptyMap(); cellFormula = ""; cellAddress = ""
         cursorRect = null; cellRect = null; selectionRects = emptyList()
         cursorVisible = false; docReady = false; document = null; format = null
         invalidateTick = 0; tapTick = 0; lastInvalidate = null
+        cellEditActive = false; cellEditTick = 0
+        cellEditCancelTick = 0; cellEditCommitTick = 0; cellEditEndTick = 0
+        cellDraftMirror = ""; cellSeedMirror = ""; cellDraftDirty = false
+        cellEditPendingSync = false
+        addressCallbackSeq = 0; formulaCallbackSeq = 0
+        pendingAddressSeq = 0; pendingFormulaSeq = 0
     }
 
+    fun beginCellEdit(awaitingSync: Boolean = false) {
+        cellEditActive = true
+        cellEditPendingSync = awaitingSync
+        pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSyncRunnable = null
+        if (awaitingSync) {
+            pendingAddressSeq = addressCallbackSeq
+            pendingFormulaSeq = formulaCallbackSeq
+            val timeout = Runnable { confirmCellEditSync("timeout") }
+            pendingSyncRunnable = timeout
+            mainHandler.postDelayed(timeout, 600)
+        }
+        cellEditTick++
+        BgLog.log("edit", "beginCellEdit addr=$cellAddress awaitingSync=$awaitingSync")
+    }
+    private fun maybeConfirmCellEditSync() {
+        if (cellEditPendingSync &&
+            addressCallbackSeq > pendingAddressSeq &&
+            formulaCallbackSeq > pendingFormulaSeq) {
+            confirmCellEditSync("callbacks")
+        }
+    }
+    private fun confirmCellEditSync(how: String) {
+        if (!cellEditActive || !cellEditPendingSync) return
+        pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSyncRunnable = null
+        cellEditPendingSync = false
+        // Re-fire the tick so FormulaBar seeds from the now-synced
+        // address+formula and takes keyboard focus.
+        cellEditTick++
+        BgLog.log("edit", "cellEdit sync confirmed ($how) addr=$cellAddress")
+    }
+    // Single exit for every cell-edit end (check/X/Back/Done/Return,
+    // tap-away, Save, sheet switch) so no path can bypass a pending
+    // draft or leave it half-alive. Commit only a genuinely changed,
+    // fully synced draft; anything else ends as a clean no-op/cancel.
+    // Synchronous commitCell posts paste+Enter to the single LOK thread
+    // before the caller posts its mouse/save/sheet action, so order is
+    // preserved. cellEditEndTick lets the activity dismiss the keyboard
+    // instead of focus stealing back to the document input.
+    private fun endCellEdit(commitDraft: Boolean) {
+        if (!cellEditActive) return
+        val shouldCommit = commitDraft && !cellEditPendingSync && cellDraftDirty
+        val draft = cellDraftMirror
+        pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSyncRunnable = null
+        cellEditActive = false
+        cellEditPendingSync = false
+        cellDraftDirty = false
+        cellEditEndTick++
+        if (commitDraft) cellEditCommitTick++ else cellEditCancelTick++
+        BgLog.log("edit", "endCellEdit commit=$commitDraft applied=$shouldCommit")
+        if (shouldCommit) commitCell(draft)
+    }
+    fun cancelCellEdit() = endCellEdit(commitDraft = false)
+    fun commitCellEdit() = endCellEdit(commitDraft = true)
     // ---- local repaint forcing (v0.7.2 repaint fix) ----
     // CALLBACK_INVALIDATE_TILES alone is not trusted: device symptom was
     // selection highlight + keyboard suggestions with no visible text edit.
@@ -60,8 +164,42 @@ object EditBus {
     private val pendingRunnable = Runnable {
         val reason = pendingReason ?: "debounced"
         pendingReason = null
-        invalidateTick++
+        bumpTick()
         BgLog.log("repaint", "force tick=$invalidateTick reason=$reason")
+    }
+
+    // Phase A repaint coalescing: engine INVALIDATE_TILES can arrive in
+    // storms (one per keystroke batch / recalc step); each tick relaunches
+    // the visible-tile paint. Cap tick rate at one per 50ms, trailing edge
+    // guaranteed, so feedback stays under ~65ms without repaint storms on
+    // low-end hardware. Immediate paths (commit/save/size) bypass the cap.
+    private var lastTickAt = 0L
+    private var coalescePending = false
+    private val coalesceRunnable = Runnable {
+        coalescePending = false
+        bumpTick()
+    }
+    private fun bumpTick() {
+        // Any tick that actually fires satisfies every scheduled one:
+        // cancel the debounce/coalesce runnables so they cannot fire a
+        // duplicate tick a few ms later for the same repaint.
+        mainHandler.removeCallbacks(pendingRunnable); pendingReason = null
+        mainHandler.removeCallbacks(coalesceRunnable); coalescePending = false
+        lastTickAt = System.currentTimeMillis()
+        invalidateTick++
+    }
+    fun requestTick(immediate: Boolean = false) {
+        mainHandler.post {
+            val now = System.currentTimeMillis()
+            if (immediate || now - lastTickAt >= 50) {
+                mainHandler.removeCallbacks(coalesceRunnable)
+                coalescePending = false
+                bumpTick()
+            } else if (!coalescePending) {
+                coalescePending = true
+                mainHandler.postDelayed(coalesceRunnable, 50 - (now - lastTickAt))
+            }
+        }
     }
 
     fun forceInvalidate(reason: String, immediate: Boolean = false) {
@@ -69,7 +207,8 @@ object EditBus {
             if (immediate) {
                 mainHandler.removeCallbacks(pendingRunnable)
                 pendingReason = null
-                invalidateTick++
+                mainHandler.removeCallbacks(coalesceRunnable); coalescePending = false
+                bumpTick()
                 BgLog.log("repaint", "force tick=$invalidateTick reason=$reason immediate")
             } else {
                 val now = System.currentTimeMillis()
@@ -99,7 +238,7 @@ object EditBus {
         when (signal) {
             Document.CALLBACK_INVALIDATE_TILES -> {
                 lastInvalidate = parseRect(p)
-                invalidateTick++
+                requestTick()
             }
             Document.CALLBACK_INVALIDATE_VISIBLE_CURSOR,
             Document.CALLBACK_INVALIDATE_VIEW_CURSOR -> {
@@ -116,22 +255,42 @@ object EditBus {
                 if (p.trim() == "true") cursorVisible = true
                 else if (cursorRect == null) cursorVisible = false
             }
-            Document.CALLBACK_TEXT_SELECTION -> selectionRects = parseRects(p)
-            Document.CALLBACK_CELL_CURSOR -> cellRect = parseRect(p)
-            Document.CALLBACK_CELL_FORMULA -> cellFormula = p
-            Document.CALLBACK_CELL_ADDRESS -> cellAddress = p.trim()
+            Document.CALLBACK_TEXT_SELECTION -> {
+                val rects = parseRects(p)
+                if (rects != selectionRects) selectionRects = rects
+            }
+            Document.CALLBACK_CELL_CURSOR -> {
+                val rect = parseRect(p)
+                if (rect != cellRect) cellRect = rect
+            }
+            // Formula/address sync is the tap-select feedback path: assign
+            // only on change so repeat callbacks cost no recomposition.
+            // The seq counters advance on every callback (even unchanged
+            // values) so a pending double-tap edit can tell the target
+            // cell's sync has actually arrived.
+            Document.CALLBACK_CELL_FORMULA -> {
+                formulaCallbackSeq++
+                if (p != cellFormula) cellFormula = p
+                maybeConfirmCellEditSync()
+            }
+            Document.CALLBACK_CELL_ADDRESS -> {
+                addressCallbackSeq++
+                val addr = p.trim()
+                if (addr != cellAddress) cellAddress = addr
+                maybeConfirmCellEditSync()
+            }
             Document.CALLBACK_STATE_CHANGED -> {
                 // payload: ".uno:Bold=true" (may carry JSON-ish extras; take head)
                 val eq = p.indexOf('=')
                 if (eq > 0) {
                     val name = p.substring(0, eq).trim()
-                    val value = p.substring(eq + 1).trim().trim('"')
-                    if (name == ".uno:ModifiedStatus") dirty = value == "true"
-                    else states = states + (name to (value == "true"))
+                    val value = p.substring(eq + 1).trim().trim('"') == "true"
+                    if (name == ".uno:ModifiedStatus") { /* depth counter owns dirty; callback unreliable on Undo */ }
+                    else if (states[name] != value) states = states + (name to value)
                 }
             }
             Document.CALLBACK_ERROR -> status = "Engine error: ${p.take(120)}"
-            Document.CALLBACK_DOCUMENT_SIZE_CHANGED -> { lastInvalidate = null; invalidateTick++ }
+            Document.CALLBACK_DOCUMENT_SIZE_CHANGED -> { lastInvalidate = null; requestTick(immediate = true) }
         }
     }
 
@@ -149,6 +308,10 @@ object EditBus {
 
     // ---- commands (all hop to LOK thread) ----
     fun uno(command: String, args: String? = null) {
+        // While a cell draft is open, Cut/Undo/Redo would act on the
+        // engine selection behind the draft's back; the edit surface
+        // (check/X) is the only way in or out. Formatting stays live.
+        if (cellEditActive && command in CELL_EDIT_BLOCKED_UNO) return
         val doc = document ?: run { status = "Still opening document..."; return }
         val mutating = command !in READ_ONLY_UNO
         OfficeRenderer.post {
@@ -157,7 +320,11 @@ object EditBus {
                 if (mutating) forceInvalidate("uno:$command")
             }
         }
-        if (mutating) dirty = true
+        when (command) {
+            ".uno:Undo" -> { editDepth--; dirty = editDepth != savedDepth }
+            ".uno:Redo" -> { editDepth++; dirty = editDepth != savedDepth }
+            else -> if (mutating) markDirty()
+        }
     }
     // WordCraft-style insert (v0.7.3): committed IME text goes straight
     // into the document at the engine caret via pasteText (document-
@@ -166,6 +333,9 @@ object EditBus {
     // words would overwrite each other instead of appending in cell edit.
     // Control chars inside committed text become control keys, charCode 0.
     fun insertText(text: String) {
+        // Typing only via the edit surface while a cell draft is open:
+        // never reroute document-input text into engine in-cell edit.
+        if (cellEditActive) return
         val doc = document ?: run { status = "Still opening document..."; return }
         if (text.isEmpty()) return
         val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
@@ -191,11 +361,12 @@ object EditBus {
                 forceInvalidate("insertText", immediate = normalized.contains('\n'))
             }
         }
-        dirty = true
+        markDirty()
     }
     fun deleteBackward(count: Int) = deleteRun(KEY_BACKSPACE, count)
     fun deleteForward(count: Int) = deleteRun(KEY_DELETE, count)
     private fun deleteRun(keyCode: Int, count: Int) {
+        if (cellEditActive) return
         val doc = document ?: run { status = "Still opening document..."; return }
         val n = count.coerceIn(1, 4096)
         OfficeRenderer.post {
@@ -204,9 +375,12 @@ object EditBus {
                 forceInvalidate("delete:$keyCode")
             }
         }
-        dirty = true
+        markDirty()
     }
     fun key(keyCode: Int, charCode: Int = 0) {
+        // Toolbar Backspace/Enter (and any document-input key) must not
+        // reach the engine while a cell draft is open.
+        if (cellEditActive) return
         val doc = document ?: run { status = "Still opening document..."; return }
         val isEnter = keyCode == KEY_RETURN
         OfficeRenderer.post {
@@ -218,9 +392,10 @@ object EditBus {
                 forceInvalidate("key:$keyCode", immediate = isEnter)
             }
         }
-        dirty = true
+        markDirty()
     }
     fun pasteClipboard(text: String) {
+        if (cellEditActive) return
         val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post {
             try { doc.pasteText(text) } finally {
@@ -228,7 +403,7 @@ object EditBus {
                 forceInvalidate("paste")
             }
         }
-        dirty = true
+        markDirty()
     }
     fun copySelection(onResult: (String) -> Unit) {
         val doc = document ?: return
@@ -247,7 +422,7 @@ object EditBus {
                 forceInvalidate("commitCell", immediate = true)
             }
         }
-        dirty = true
+        markDirty()
     }
 
     // XLSX formula-bar local fallback (LOK thread): if CALLBACK_CELL_FORMULA
@@ -258,6 +433,10 @@ object EditBus {
         val text = runCatching { doc.selectedText() }.getOrDefault("")
             .trimEnd('\n', '\r', '\t')
         mainHandler.post {
+            // A late fallback must not overwrite the target cell's sync
+            // while a double-tap edit is pending, nor clobber the formula
+            // under a dirty draft.
+            if (cellEditPendingSync || (cellEditActive && cellDraftDirty)) return@post
             cellFormula = text
             BgLog.log("edit", "cellFormula fallback len=${text.length} addr=$cellAddress")
         }
@@ -279,6 +458,7 @@ object EditBus {
     }
 
     private val READ_ONLY_UNO = setOf(".uno:Copy")
+    private val CELL_EDIT_BLOCKED_UNO = setOf(".uno:Cut", ".uno:Undo", ".uno:Redo")
     private val HEAD_SAFE_SIGNALS = setOf(0, 1, 2, 3, 4, 5, 8, 13, 14, 17, 24, 25, 26, 28, 33, 34)
     const val KEY_RETURN = 1280
     const val KEY_ESCAPE = 1281

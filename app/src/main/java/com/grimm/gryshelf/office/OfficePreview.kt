@@ -24,7 +24,6 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -483,6 +482,12 @@ internal class OfficeDocument(
 }
 
 private val CaretBlue = Color(0xFF1A73E8)
+
+// Manual double-tap tracking (Phase A): detectTapGestures delays onTap by
+// the double-tap timeout when onDoubleTap is present, which made cell
+// select + formula-bar sync feel laggy. Tracking taps ourselves lets a
+// single tap select on release, instantly.
+private class TapTracker { var at = 0L; var pos = Offset.Zero }
 private const val CALC_TWIPS_PER_PIXEL = 15f
 private const val MAX_DOCUMENT_BYTES = 25L * 1024 * 1024
 
@@ -565,6 +570,9 @@ fun OfficePreview(
                 direction = IntOffset(0, if (position >= current.origin.y) 1 else -1),
             )
         } else {
+            // Sheet switch must not bypass a pending cell draft: commit
+            // it (LOK-queue order) before the part changes under it.
+            if (format == OfficeFormat.WORKBOOK && index != part) EditBus.commitCellEdit()
             part = index
         }
     }
@@ -1073,32 +1081,80 @@ private fun OfficePartSurface(
         }
         val drawOrder = remember(sharpFrames) { sharpFrames.sortedBy { it.tile.rasterScale } }
         val loading = if (isContinuous) drawOrder.isEmpty() else rendered == null
+        val tapTracker = remember { TapTracker() }
         Canvas(
             Modifier.fillMaxSize()
                 .pointerInput(documentSize, viewport, baseScale) {
-                    detectTapGestures(
-                        onTap = { focus ->
-                            if (EditBus.editing) {
-                                val sc = baseScale * viewportState.value.zoom
-                                val org = clampOrigin(viewportState.value.origin, sc)
-                                val layout = org + (focus - contentOffset(sc)) / sc
-                                val docPoint = document.layoutToDoc(layout)
-                                if (docPoint != null) { EditBus.tapTick++; OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 1) } }
-                            }
-                        },
-                        onDoubleTap = { focus ->
-                            if (EditBus.editing) {
-                                val sc = baseScale * viewportState.value.zoom
-                                val org = clampOrigin(viewportState.value.origin, sc)
-                                val layout = org + (focus - contentOffset(sc)) / sc
-                                val docPoint = document.layoutToDoc(layout)
-                                if (docPoint != null) OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 2) }
-                            } else {
+                    // Phase A tap handling: single tap fires on release with
+                    // no double-tap-timeout wait (instant cell select +
+                    // formula sync); double-tap tracked manually. Drags (past touch slop) and multi-touch are
+                    // left to the navigation gesture below.
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var maxDist = 0f
+                        var multi = false
+                        var canceled = false
+                        var upPos = down.position
+                        var upAt = down.uptimeMillis
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.count { it.pressed } > 1) multi = true
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            // Compose 1.7.6 has no PointerInputChange
+                            // .isCanceled; a consumed up (gesture taken
+                            // over / canceled by another detector) is
+                            // the available cancel signal. A hard system
+                            // cancel throws CancellationException out of
+                            // awaitPointerEvent, so tap code never runs.
+                            if (!change.pressed && change.isConsumed) canceled = true
+                            maxDist = maxOf(maxDist, (change.position - down.position).getDistance())
+                            upPos = change.position; upAt = change.uptimeMillis
+                            if (!change.pressed) break
+                        }
+                        // A canceled gesture or a long hold is not a tap:
+                        // neither may select a cell or open cell edit.
+                        if (canceled || multi || maxDist > viewConfiguration.touchSlop ||
+                            upAt - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis)
+                            return@awaitEachGesture
+                        val isDouble = upAt - tapTracker.at in 1..350 &&
+                            (upPos - tapTracker.pos).getDistance() < 64.dp.toPx()
+                        tapTracker.at = if (isDouble) 0L else upAt
+                        tapTracker.pos = upPos
+                        if (!EditBus.editing) {
+                            if (isDouble) {
                                 val currentZoom = viewportState.value.zoom
-                                transform(focus, Offset.Zero, if (currentZoom == 1f) 2f else 1f / currentZoom)
+                                transform(upPos, Offset.Zero, if (currentZoom == 1f) 2f else 1f / currentZoom)
                             }
-                        },
-                    )
+                            return@awaitEachGesture
+                        }
+                        val sc = baseScale * viewportState.value.zoom
+                        val org = clampOrigin(viewportState.value.origin, sc)
+                        val layout = org + (upPos - contentOffset(sc)) / sc
+                        val docPoint = document.layoutToDoc(layout) ?: return@awaitEachGesture
+                        when {
+                            // Double-tap a cell: surface cell-edit mode
+                            // (formula-bar editor, check/X). Engine in-cell
+                            // edit (mouse count 2) is the laggy path on
+                            // device, so it is not used for sheets.
+                            isDouble && isWorkbook -> {
+                                EditBus.commitCellEdit()
+                                EditBus.tapTick++
+                                OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 1) }
+                                // Draft seeds only after the target cell's
+                                // address+formula callbacks sync, never
+                                // from the previous cell's stale formula.
+                                EditBus.beginCellEdit(awaitingSync = true)
+                            }
+                            isDouble -> OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 2) }
+                            else -> {
+                                // Tap another cell while editing commits
+                                // first, in LOK-queue order (Excel behavior).
+                                EditBus.commitCellEdit()
+                                EditBus.tapTick++
+                                OfficeRenderer.post { document.mouse(docPoint.x, docPoint.y, 1) }
+                            }
+                        }
+                    }
                 }
                 .pointerInput(documentSize, viewport, baseScale) {
                     detectOfficeNavigation(
