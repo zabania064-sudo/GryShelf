@@ -1209,7 +1209,7 @@ fun SettingsScreen(onBack: () -> Unit, onAddFolder: () -> Unit, onRescan: () -> 
         Spacer(Modifier.height(22.dp))
         SectionLabel("About")
         Spacer(Modifier.height(10.dp))
-        Txt("GryShelf 0.9.3\nYour documents stay on this device. No account, no cloud, no ads.", 14, T.text2)
+        Txt("GryShelf 0.9.4\nYour documents stay on this device. No account, no cloud, no ads.", 14, T.text2)
         Spacer(Modifier.height(24.dp))
         SectionLabel("Diagnostics")
         Spacer(Modifier.height(10.dp))

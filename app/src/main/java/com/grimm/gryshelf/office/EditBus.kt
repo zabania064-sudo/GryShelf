@@ -34,6 +34,10 @@ object EditBus {
     fun markSavedDepth(depth: Int) { savedDepth = depth; dirty = editDepth != savedDepth }
     fun markClean() { editDepth = 0; savedDepth = 0; redoDepth = 0; dirty = false }
     var saving by mutableStateOf(false)
+    // Package-op transaction (save -> OOXML edit -> reload): all engine
+    // input is blocked so edits cannot land in the document being
+    // destroyed by the reload.
+    var packageBusy by mutableStateOf(false)
     var status by mutableStateOf("")
     // toolbar state from CALLBACK_STATE_CHANGED (.uno:Bold=true etc)
     var states by mutableStateOf<Map<String, Boolean>>(emptyMap())
@@ -177,7 +181,7 @@ object EditBus {
         lastTickAt = 0L
         pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSyncRunnable = null
-        editing = false; markClean(); saving = false; status = ""
+        editing = false; markClean(); saving = false; packageBusy = false; status = ""
         states = emptyMap(); cellFormula = ""; cellAddress = ""
         cursorRect = null; cellRect = null; selectionRects = emptyList()
         cursorVisible = false; docReady = false; document = null; format = null
@@ -441,6 +445,7 @@ object EditBus {
 
     // ---- commands (all hop to LOK thread) ----
     fun uno(command: String, args: String? = null, mutatingOverride: Boolean? = null) {
+        if (packageBusy || !docReady) { status = "Applying change, wait..."; return }
         // While a cell draft is open, Cut/Undo/Redo would act on the
         // engine selection behind the draft's back; the edit surface
         // (check/X) is the only way in or out. Formatting stays live.
@@ -473,6 +478,7 @@ object EditBus {
     // words would overwrite each other instead of appending in cell edit.
     // Control chars inside committed text become control keys, charCode 0.
     fun insertText(text: String) {
+        if (packageBusy || !docReady) { status = "Applying change, wait..."; return }
         // Typing only via the edit surface while a cell draft is open:
         // never reroute document-input text into engine in-cell edit.
         if (cellEditActive) return
@@ -506,6 +512,7 @@ object EditBus {
     fun deleteBackward(count: Int) = deleteRun(KEY_BACKSPACE, count)
     fun deleteForward(count: Int) = deleteRun(KEY_DELETE, count)
     private fun deleteRun(keyCode: Int, count: Int) {
+        if (packageBusy || !docReady) { status = "Applying change, wait..."; return }
         if (cellEditActive) return
         val doc = document ?: run { status = "Still opening document..."; return }
         val n = count.coerceIn(1, 4096)
@@ -518,6 +525,7 @@ object EditBus {
         markDirty()
     }
     fun key(keyCode: Int, charCode: Int = 0) {
+        if (packageBusy || !docReady) { status = "Applying change, wait..."; return }
         // Toolbar Backspace/Enter (and any document-input key) must not
         // reach the engine while a cell draft is open.
         if (cellEditActive) return
@@ -535,6 +543,7 @@ object EditBus {
         markDirty()
     }
     fun pasteClipboard(text: String) {
+        if (packageBusy || !docReady) { status = "Applying change, wait..."; return }
         if (cellEditActive) return
         val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post {
@@ -551,6 +560,7 @@ object EditBus {
     }
     // XLSX formula bar commit: paste into selected cell, then Enter.
     fun commitCell(text: String) {
+        if (packageBusy || !docReady) { status = "Applying change, wait..."; return }
         val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post {
             try {
@@ -624,6 +634,7 @@ object EditBus {
         forceInvalidate("notesMode", immediate = true)
     }
     fun saveTo(temp: java.io.File, formatExt: String, onDone: (Boolean, String) -> Unit) {
+        if (!docReady) { onDone(false, "Document not ready"); return }
         val doc = document ?: run { onDone(false, "Document not ready"); return }
         saving = true
         OfficeRenderer.post {

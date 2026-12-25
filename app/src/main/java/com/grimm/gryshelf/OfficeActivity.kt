@@ -96,6 +96,8 @@ class OfficeActivity : ComponentActivity() {
                 var formatOpen by remember { mutableStateOf(false) }
                 var present by remember { mutableStateOf(false) }
                 var pendingExport by remember { mutableStateOf<Pair<File, String>?>(null) }
+                var reloadTick by remember { mutableIntStateOf(0) }
+                var restorePart by remember { mutableIntStateOf(-1) }
                 // Export destination via SAF: for content:// originals
                 // the working file lives in cache, so writing beside it
                 // hid the export where the user could never find it.
@@ -172,8 +174,15 @@ class OfficeActivity : ComponentActivity() {
                     if (EditBus.saving) { msg = "Saving to original file, wait..."; return }
                     if (EditBus.dirty) confirmClose = true else closeOffice()
                 }
-                fun doSave(thenClose: Boolean) {
-                    if (EditBus.saving) { msg = "Save already in progress..."; return }
+                fun doSave(thenClose: Boolean, packageOp: PackageOp? = null) {
+                    if (EditBus.saving || EditBus.packageBusy) { msg = "Save already in progress..."; return }
+                    if (!EditBus.docReady) { msg = "Document still opening..."; return }
+                    if (packageOp != null) {
+                        EditBus.packageBusy = true
+                        EditBus.saving = true
+                        restorePart = EditBus.partIndex
+                        msg = "Applying " + packageOp.label + "..."
+                    }
                     // Save must not bypass a pending cell draft: commit it
                     // first; LOK-queue order puts paste+Enter before saveAs.
                     EditBus.commitCellEdit()
@@ -182,7 +191,7 @@ class OfficeActivity : ComponentActivity() {
                     val depthAtSave = EditBus.currentDepth()
                     val temp = File(cacheDir, "edit-save.$ext")
                     EditBus.saveTo(temp, ext) { ok, err ->
-                        if (!ok) { msg = err; BgLog.log(this@OfficeActivity, "edit", "save failed"); return@saveTo }
+                        if (!ok) { EditBus.packageBusy = false; EditBus.saving = false; msg = err; BgLog.log(this@OfficeActivity, "edit", "save failed"); return@saveTo }
                         try {
                             // keep one .bak of the pre-edit original, atomic replace
                             val bak = File(file.parentFile, file.name + ".bak")
@@ -198,15 +207,52 @@ class OfficeActivity : ComponentActivity() {
                             // opened stayed unchanged until exit.
                             val srcUri = docUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
                             if (srcUri == null || srcUri.scheme == "file") {
+                                if (packageOp != null) {
+                                    Thread {
+                                        val opError = try {
+                                            file.copyTo(File(file.parentFile,
+                                                file.name + ".pre-op.bak"), overwrite = true)
+                                            applyPackageOp(file, packageOp); null
+                                        } catch (t: Throwable) {
+                                            ErrLog.add("package-op", t); t.message
+                                        }
+                                        runOnUiThread {
+                                            EditBus.markSavedDepth(depthAtSave)
+                                            EditBus.saving = false
+                                            if (opError == null) {
+                                                EditBus.docReady = false
+                                                reloadTick++
+                                                msg = packageOp.label + " applied, reloading"
+                                            } else {
+                                                EditBus.packageBusy = false
+                                                msg = "Saved, but " + packageOp.label +
+                                                    " failed: " + opError
+                                            }
+                                        }
+                                    }.start()
+                                } else {
                                 EditBus.markSavedDepth(depthAtSave)
                                 msg = "Saved"
                                 BgLog.log(this@OfficeActivity, "edit", "save ok local")
                                 if (thenClose && !EditBus.dirty && !EditBus.cellEditActive) closeOffice()
-                                else if (thenClose) msg = "Saved. New edits since save are unsaved." 
+                                else if (thenClose) msg = "Saved. New edits since save are unsaved."
+                                }
                             } else {
                                 msg = "Saving to original file..."
                                 EditBus.saving = true
                                 Thread {
+                                    var opError: String? = null
+                                    if (packageOp != null) {
+                                        try {
+                                            file.copyTo(File(file.parentFile,
+                                                file.name + ".pre-op.bak"), overwrite = true)
+                                            applyPackageOp(file, packageOp)
+                                        }
+                                        catch (t: Throwable) {
+                                            ErrLog.add("package-op", t)
+                                            opError = t.message
+                                        }
+                                    }
                                     val ok = try {
                                         contentResolver.openOutputStream(srcUri, "wt")?.use { out ->
                                             file.inputStream().use { it.copyTo(out) }
@@ -218,12 +264,33 @@ class OfficeActivity : ComponentActivity() {
                                     BgLog.log(this@OfficeActivity, "edit", "writeback ok=$ok")
                                     runOnUiThread {
                                         EditBus.saving = false
-                                        if (ok) {
+                                        if (packageOp != null && opError == null) {
+                                            // Reload regardless of write-back:
+                                            // the local copy carries the op, so
+                                            // the engine must not overwrite it
+                                            // on the next save.
+                                            if (ok) {
+                                                EditBus.markSavedDepth(depthAtSave)
+                                                try { File(filesDir, "office-writeback.ok")
+                                                    .writeText(docUri + "\n" + file.lastModified() + "\n" + file.length()) }
+                                                catch (_: Throwable) {}
+                                                msg = packageOp.label + " applied, reloading"
+                                            } else {
+                                                EditBus.markDirty()
+                                                msg = packageOp.label +
+                                                    " applied in GryShelf copy; original is read-only. Save again to retry."
+                                            }
+                                            EditBus.docReady = false
+                                            reloadTick++
+                                        } else if (ok) {
                                             EditBus.markSavedDepth(depthAtSave)
                                             try { File(filesDir, "office-writeback.ok")
                                                 .writeText(docUri + "\n" + file.lastModified() + "\n" + file.length()) }
                                             catch (_: Throwable) {}
-                                            msg = "Saved to original file"
+                                            msg = if (opError != null)
+                                                "Saved to original, but " + packageOp?.label +
+                                                    " failed: " + opError
+                                                else "Saved to original file"
                                             if (thenClose && !EditBus.dirty && !EditBus.cellEditActive) closeOffice()
                                             else if (thenClose) msg = "Saved to original. New edits since save are unsaved." 
                                         } else {
@@ -321,6 +388,9 @@ class OfficeActivity : ComponentActivity() {
                         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                         imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
                     }
+                }
+                LaunchedEffect(EditBus.docReady) {
+                    if (EditBus.docReady) EditBus.packageBusy = false
                 }
                 LaunchedEffect(Unit) {
                     if (intent.getBooleanExtra("edit", false) && editable) {
@@ -426,12 +496,14 @@ class OfficeActivity : ComponentActivity() {
                                 EditBus.editing = false; formatOpen = false
                                 chromeVisible = false; present = true
                             },
-                            onWordCount = { EditBus.wordCount { wordCountText = it } })
+                            onWordCount = { EditBus.wordCount { wordCountText = it } },
+                            onPackageOp = { op -> doSave(false, op) })
                         if (ext == "xlsx") FormulaBar()
                     }
                     if ((msg.isNotBlank() || EditBus.status.isNotBlank()) && (chromeVisible || EditBus.editing))
                         Txt(msg.ifBlank { EditBus.status }, 12, T.text2)
                     Box(Modifier.weight(1f).fillMaxWidth()) {
+                    androidx.compose.runtime.key(reloadTick) {
                     OfficePreview(
                         file = file,
                         modifier = Modifier.fillMaxSize(),
@@ -441,7 +513,9 @@ class OfficeActivity : ComponentActivity() {
                         bottomBar = { nav ->
                             var restored by remember { mutableStateOf(false) }
                             LaunchedEffect(nav.count) {
-                                if (!restored && startPos > 0 && nav.count > startPos) { nav.goTo(startPos); restored = true }
+                                if (restorePart >= 0 && nav.count > restorePart) {
+                                    nav.goTo(restorePart); restorePart = -1; restored = true
+                                } else if (!restored && startPos > 0 && nav.count > startPos) { nav.goTo(startPos); restored = true }
                             }
                             LaunchedEffect(nav.index, nav.count) {
                                 val pos = if (nav.count > 0) "${nav.index}/${nav.count}" else "${nav.index}"
@@ -496,6 +570,7 @@ class OfficeActivity : ComponentActivity() {
                             onRelease = { view -> if (docInput === view) docInput = null },
                             modifier = Modifier.size(48.dp, 1.dp),
                         )
+                    }
                     }
                     }
                 }
@@ -720,7 +795,8 @@ class OfficeActivity : ComponentActivity() {
                             onExportPng: () -> Unit = {},
                             onInsertImage: () -> Unit = {},
                             onPresent: () -> Unit = {},
-                            onWordCount: () -> Unit) {
+                            onWordCount: () -> Unit,
+                            onPackageOp: (PackageOp) -> Unit = {}) {
         val st = EditBus.states
         // Sheet dialog targets captured at open: name, engine index,
         // visible index. Hidden sheets shift engine vs visible, and
@@ -732,6 +808,12 @@ class OfficeActivity : ComponentActivity() {
         var tableOpen by remember { mutableStateOf(false) }
         var pageSetupOpen by remember { mutableStateOf(false) }
         var namesOpen by remember { mutableStateOf(false) }
+        var createNameOpen by remember { mutableStateOf(false) }
+        var conditionalOpen by remember { mutableStateOf(false) }
+        var layoutOpen by remember { mutableStateOf(false) }
+        var transitionOpen by remember { mutableStateOf(false) }
+        var shapeOpen by remember { mutableStateOf(false) }
+        var backgroundOpen by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxWidth().heightIn(max = 264.dp)
             .verticalScroll(rememberScrollState())) {
             if (ext == "docx") {
@@ -1035,6 +1117,12 @@ class OfficeActivity : ComponentActivity() {
                     ToolBtn("Named ranges", "Named ranges in this workbook") {
                         namesOpen = true
                     }
+                    ToolBtn("Create name", "Create a named range") {
+                        createNameOpen = true
+                    }
+                    ToolBtn("Conditional", "Conditional formatting rule") {
+                        conditionalOpen = true
+                    }
                 }
             }
             if (ext == "pptx") {
@@ -1092,6 +1180,12 @@ class OfficeActivity : ComponentActivity() {
                     }
                     ToolBtn("Delete slide", "Delete slide") {
                         if (EditBus.partCount > 1) confirmDeleteSlide = true
+                    }
+                    ToolBtn("Layout", "Change slide layout") { layoutOpen = true }
+                    ToolBtn("Transition", "Slide transition") { transitionOpen = true }
+                    ToolBtn("Shape", "Insert shape") { shapeOpen = true }
+                    ToolBtn("Background", "Slide background color") {
+                        backgroundOpen = true
                     }
                 }
             }
@@ -1229,6 +1323,230 @@ class OfficeActivity : ComponentActivity() {
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     DialogIconAction(GIcon.Close, "Close") { namesOpen = false }
+                }
+            }
+        }
+        if (createNameOpen) {
+            var name by remember { mutableStateOf("") }
+            var range by remember { mutableStateOf(
+                EditBus.cellAddress.substringAfterLast('.').ifBlank { "A1" }) }
+            val sheetName = remember { EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
+            DialogueWindow("Create named range",
+                "Workbook name for a range on $sheetName. Saves and reloads to apply.",
+                onDismiss = { createNameOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                PanelTextField(name, "Name (letters, digits, _)") { name = it }
+                Spacer(Modifier.height(8.dp))
+                PanelTextField(range, "Range (for example A1:B10)") { range = it }
+                if (name.isNotBlank() && !validDefinedName(name))
+                    Txt("Invalid name: start with a letter or _, no spaces, not a cell reference.",
+                        12, T.danger)
+                if (range.isNotBlank() && normalizeRange(range) == null)
+                    Txt("Invalid range.", 12, T.danger)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { createNameOpen = false }
+                    DialogIconAction(GIcon.Check, "Create", tint = T.accent, bold = true) {
+                        if (validDefinedName(name) && normalizeRange(range) != null) {
+                            createNameOpen = false
+                            onPackageOp(PackageOp.NamedRangeCreate(
+                                name.trim(), sheetName, range.trim()))
+                        }
+                    }
+                }
+            }
+        }
+        if (conditionalOpen) {
+            var range by remember { mutableStateOf(
+                EditBus.cellAddress.substringAfterLast('.').ifBlank { "A1:A10" }) }
+            var operator by remember { mutableStateOf("greaterThan") }
+            var value by remember { mutableStateOf("0") }
+            var value2 by remember { mutableStateOf("100") }
+            var fill by remember { mutableStateOf("FFC7CE") }
+            val sheetName = remember { EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
+            DialogueWindow("Conditional formatting",
+                "Highlight cells on $sheetName by value. Saves and reloads to apply.",
+                onDismiss = { conditionalOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                PanelTextField(range, "Range (for example B2:B100)") { range = it }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for ((op, label) in CONDITIONAL_OPERATORS) {
+                        ToolBtn(label, "Operator $label", operator == op) { operator = op }
+                    }
+                }
+                PanelTextField(value, "Value") { value = it }
+                if (operator in listOf("between", "notBetween")) {
+                    Spacer(Modifier.height(8.dp))
+                    PanelTextField(value2, "Second value") { value2 = it }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for ((label, hex) in listOf("Red" to "FFC7CE", "Green" to "C6EFCE",
+                            "Yellow" to "FFEB9C", "Blue" to "BDD7EE",
+                            "Orange" to "FCE4D6")) {
+                        ToolBtn(label, "Fill $label", fill == hex) { fill = hex }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { conditionalOpen = false }
+                    DialogIconAction(GIcon.Check, "Apply", tint = T.accent, bold = true) {
+                        if (normalizeRange(range) != null &&
+                            value.trim().toDoubleOrNull()?.isFinite() == true &&
+                            (operator !in listOf("between", "notBetween") ||
+                                value2.trim().toDoubleOrNull()?.isFinite() == true)) {
+                            conditionalOpen = false
+                            onPackageOp(PackageOp.ConditionalFormat(
+                                sheetName, range.trim(), operator,
+                                value.trim(), value2.trim(), fill))
+                        }
+                    }
+                }
+                Hairline()
+                Txt("Presets on the current selection (engine, no reload):",
+                    12, T.text2)
+                Row(Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ToolBtn("Color scale", "Color scale preset") {
+                        conditionalOpen = false
+                        EditBus.uno(".uno:ColorScaleFormatDialog",
+                            "{\"IconSet\":{\"type\":\"short\",\"value\":0}}")
+                    }
+                    ToolBtn("Data bars", "Data bar preset") {
+                        conditionalOpen = false
+                        EditBus.uno(".uno:DataBarFormatDialog",
+                            "{\"IconSet\":{\"type\":\"short\",\"value\":0}}")
+                    }
+                    ToolBtn("Icon set", "Icon set preset") {
+                        conditionalOpen = false
+                        EditBus.uno(".uno:IconSetFormatDialog",
+                            "{\"IconSet\":{\"type\":\"short\",\"value\":1}}")
+                    }
+                }
+            }
+        }
+        if (layoutOpen) {
+            // Live Impress AutoLayout dispatch (.uno:AssignLayout,
+            // WhatLayout enum verified in LibreOffice core). Package
+            // layout-rel swaps orphan placeholders, so not used here.
+            DialogueWindow("Slide layout",
+                "Layout for slide ${EditBus.partIndex + 1}. Empty placeholders may be removed; Undo restores.",
+                onDismiss = { layoutOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Column(Modifier.heightIn(max = 300.dp)
+                    .verticalScroll(rememberScrollState())) {
+                    for ((value, label) in listOf(
+                            20 to "Blank", 0 to "Title slide",
+                            1 to "Title, content", 3 to "Title and 2 content",
+                            19 to "Title only", 32 to "Centered text",
+                            14 to "Title, content over content",
+                            15 to "Title, 2 content and content",
+                            18 to "Title, 4 content",
+                            34 to "Title, 6 content")) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .clickable {
+                                layoutOpen = false
+                                EditBus.structuralUno(".uno:AssignLayout",
+                                    "{\"WhatLayout\":{\"type\":\"long\",\"value\":$value}}",
+                                    goToPart = EditBus.partIndex)
+                            }
+                            .padding(vertical = 10.dp)
+                            .semantics { role = Role.Button
+                                contentDescription = "Layout $label" }) {
+                            Txt(label, 14, T.text, bold = true)
+                        }
+                        Hairline()
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Close") { layoutOpen = false }
+                }
+            }
+        }
+        if (transitionOpen) {
+            val targetSlide = remember { EditBus.partIndex }
+            DialogueWindow("Slide transition",
+                "Transition into slide ${targetSlide + 1}. Saves and reloads to apply.",
+                onDismiss = { transitionOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Column(Modifier.heightIn(max = 300.dp)
+                    .verticalScroll(rememberScrollState())) {
+                    for ((kind, label) in SLIDE_TRANSITIONS) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .clickable {
+                                transitionOpen = false
+                                onPackageOp(PackageOp.SlideTransition(
+                                    targetSlide, kind))
+                            }
+                            .padding(vertical = 10.dp)
+                            .semantics { role = Role.Button
+                                contentDescription = "Transition $label" }) {
+                            Txt(label, 14, T.text, bold = true)
+                        }
+                        Hairline()
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Close") { transitionOpen = false }
+                }
+            }
+        }
+        if (shapeOpen) {
+            var kind by remember { mutableStateOf("rect") }
+            var text by remember { mutableStateOf("") }
+            var fill by remember { mutableStateOf("4F81BD") }
+            val targetSlide = remember { EditBus.partIndex }
+            DialogueWindow("Insert shape",
+                "Shape on slide ${targetSlide + 1}. Saves and reloads to apply.",
+                onDismiss = { shapeOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for ((k, label) in SLIDE_SHAPES) {
+                        ToolBtn(label, "Shape $label", kind == k) { kind = k }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                if (kind != "line") PanelTextField(text, "Text inside (optional)") { text = it }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for ((label, hex) in listOf("Blue" to "4F81BD", "Red" to "C0504D",
+                            "Green" to "9BBB59", "Purple" to "8064A2",
+                            "Gray" to "616161", "Black" to "000000")) {
+                        ToolBtn(label, "Fill $label", fill == hex) { fill = hex }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { shapeOpen = false }
+                    DialogIconAction(GIcon.Check, "Insert", tint = T.accent, bold = true) {
+                        shapeOpen = false
+                        onPackageOp(PackageOp.SlideShape(
+                            targetSlide, kind, text, fill))
+                    }
+                }
+            }
+        }
+        if (backgroundOpen) {
+            val targetSlide = remember { EditBus.partIndex }
+            DialogueWindow("Slide background",
+                "Background color for slide ${targetSlide + 1}. Saves and reloads to apply.",
+                onDismiss = { backgroundOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for ((label, hex) in listOf("White" to "FFFFFF", "Black" to "000000",
+                            "Basalt" to "1A1A1A", "Bone" to "F7F3E8",
+                            "Glacier" to "B8E2F2", "Blue" to "1F497D",
+                            "Red" to "C0504D", "Green" to "9BBB59")) {
+                        ToolBtn(label, "Background $label") {
+                            backgroundOpen = false
+                            onPackageOp(PackageOp.SlideBackground(
+                                targetSlide, hex))
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Close") { backgroundOpen = false }
                 }
             }
         }

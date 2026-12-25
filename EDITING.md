@@ -82,3 +82,20 @@
   reads XLSX, PdfBox JVM reads PDF outline/annotations/rotation
   (text-stripper/flatten need real Android, stub limits on JVM).
   Full APK compile-verified only; device retest owed for every dispatch.
+
+# GryShelf v0.9.4 full pack (2026-12-25, device UNVERIFIED)
+- Deferred features shipped as deterministic OOXML package ops
+  (PackageOps.kt): editor saves, op applies to the saved package,
+  editor reloads. No fake buttons; layout/presets use source-verified dispatch.
+- Excel: create named range (validated, redefine replaces),
+  conditional formatting cellIs rules (operators incl. between,
+  dxf fill), plus engine presets color scale / data bars / icon set
+  on the current selection (.uno:*FormatDialog short preset).
+- PPTX: slide layout via live .uno:AssignLayout AutoLayout dispatch,
+  transitions (fade/push/wipe/split/cover/cut/dissolve/wheel/none),
+  shape insert (rect/roundRect/ellipse/triangle/diamond/arrow/line/
+  text box, optional text + fill), slide background color.
+- Tests: package_ops_test JVM pass on heavy stress fixtures
+  (10k-row XLSX ops ~1.7s, 60-slide PPTX ops ~0.6s, XML validated,
+  openpyxl reads named ranges + 2 CF rules). Invalid ops leave the
+  file byte-identical. Device test still owed before claims.

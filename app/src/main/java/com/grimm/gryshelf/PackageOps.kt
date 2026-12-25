@@ -1,0 +1,429 @@
+package com.grimm.gryshelf
+
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+// Full pack (v0.9.4): deferred features whose LibreOffice dispatch
+// forms are dialog-only or unverified on the LOK surface (Calc
+// conditional formatting + named-range creation, Impress layout /
+// transition / shape insert). Instead of fake buttons dispatching
+// guessed arguments, these are deterministic OOXML package edits:
+// the editor saves first, the op is applied to the saved package,
+// then the editor reloads so the engine sees exactly what is on
+// disk. Pure JVM logic, tested against the heavy stress fixtures.
+
+sealed class PackageOp {
+    abstract val label: String
+    data class NamedRangeCreate(val name: String, val sheetName: String,
+        val range: String) : PackageOp() {
+        override val label get() = "Named range $name"
+    }
+    data class ConditionalFormat(val sheetName: String, val range: String,
+        val operator: String, val value: String, val value2: String,
+        val fillRgb: String) : PackageOp() {
+        override val label get() = "Conditional formatting on $range"
+    }
+    data class SlideTransition(val slideIndex: Int, val kind: String) : PackageOp() {
+        override val label get() = "Slide transition: $kind"
+    }
+    data class SlideShape(val slideIndex: Int, val kind: String,
+        val text: String, val fillRgb: String) : PackageOp() {
+        override val label get() = "Insert $kind shape"
+    }
+    data class SlideBackground(val slideIndex: Int, val fillRgb: String) : PackageOp() {
+        override val label get() = "Slide background"
+    }
+}
+
+private fun xmlEscape(s: String): String = s
+    .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    .replace("\"", "&quot;").replace("'", "&apos;")
+
+private fun attr(xml: String, tag: String, name: String): String? =
+    Regex("""<$tag\b[^>]*\b$name="([^"]*)"""").find(xml)?.groupValues?.get(1)
+
+private fun readZip(file: File): LinkedHashMap<String, ByteArray> {
+    val out = LinkedHashMap<String, ByteArray>()
+    ZipFile(file).use { zip ->
+        val entries = zip.entries()
+        var total = 0L
+        while (entries.hasMoreElements()) {
+            val e = entries.nextElement()
+            if (e.isDirectory) continue
+            check(out.size < 10_000) { "package has too many parts" }
+            check(e.name !in out) { "package has duplicate part ${e.name}" }
+            val bytes = zip.getInputStream(e).use { it.readBytes() }
+            total += bytes.size
+            check(total <= 512L * 1024 * 1024) { "package expanded size too large" }
+            out[e.name] = bytes
+        }
+    }
+    return out
+}
+
+private fun writeZipAtomic(file: File, parts: Map<String, ByteArray>) {
+    val staging = File(file.parentFile, ".gryshelf-pkg-" + file.name)
+    ZipOutputStream(staging.outputStream().buffered()).use { zip ->
+        for ((name, bytes) in parts) {
+            zip.putNextEntry(ZipEntry(name))
+            zip.write(bytes)
+            zip.closeEntry()
+        }
+    }
+    check(staging.length() > 0) { "package rewrite produced empty file" }
+    // Validate the rewritten package opens and every XML part parses
+    // before it replaces the saved document.
+    ZipFile(staging).use { zip ->
+        val factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+            .apply {
+                isNamespaceAware = true
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                setFeature("http://xml.org/sax/features/external-general-entities", false)
+                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+                isExpandEntityReferences = false
+            }
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            val e = entries.nextElement()
+            if (e.name.endsWith(".xml") || e.name.endsWith(".rels")) {
+                zip.getInputStream(e).use { factory.newDocumentBuilder().parse(it) }
+            }
+        }
+    }
+    check(staging.renameTo(file)) { "package rewrite rename failed" }
+}
+
+private fun partText(parts: Map<String, ByteArray>, name: String): String =
+    parts[name]?.toString(Charsets.UTF_8)
+        ?: throw IllegalStateException("missing package part $name")
+
+private fun putText(parts: MutableMap<String, ByteArray>, name: String, text: String) {
+    parts[name] = text.toByteArray(Charsets.UTF_8)
+}
+
+// ---- XLSX helpers ----
+
+private val CELL_REF = Regex("""^\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$""")
+
+/** Normalize "a1:b9" / "A1" to absolute "$A$1:$B$9"; null if invalid. */
+fun normalizeRange(range: String): String? {
+    val pieces = range.trim().split(":")
+    if (pieces.size !in 1..2) return null
+    val cells = pieces.map { p ->
+        val m = CELL_REF.matchEntire(p.trim()) ?: return null
+        val col = m.groupValues[1].uppercase()
+        val row = m.groupValues[2].toIntOrNull() ?: return null
+        if (row < 1 || row > 1_048_576) return null
+        if (col.fold(0) { a, ch -> a * 26 + (ch - 'A' + 1) } > 16_384) return null
+        col to row
+    }
+    fun colNum(c: String) = c.fold(0) { a, ch -> a * 26 + (ch - 'A' + 1) }
+    val sorted = cells.sortedWith(compareBy({ it.second }, { colNum(it.first) }))
+    // Keep user corner order for columns too: min col/row to max col/row.
+    val minCol = cells.minByOrNull { colNum(it.first) }!!.first
+    val maxCol = cells.maxByOrNull { colNum(it.first) }!!.first
+    val minRow = cells.minOf { it.second }
+    val maxRow = cells.maxOf { it.second }
+    val a = "\$$minCol\$$minRow"
+    val b = "\$$maxCol\$$maxRow"
+    return if (a == b) a else "$a:$b"
+}
+
+fun validDefinedName(name: String): Boolean {
+    val n = name.trim()
+    if (n.isEmpty() || n.length > 255) return false
+    if (!Regex("""^[A-Za-z_\\][A-Za-z0-9_.]*$""").matches(n)) return false
+    // Reject anything that parses as a cell reference (A1, R1C1 style).
+    if (CELL_REF.matches(n)) return false
+    if (Regex("""^[Rr][0-9]+[Cc][0-9]+$""").matches(n)) return false
+    if (n.equals("C", true) || n.equals("R", true)) return false
+    if (n.lowercase() in setOf("print_area", "print_titles", "_filterdatabase"))
+        return false
+    return true
+}
+
+private fun sheetPartByName(parts: Map<String, ByteArray>, sheetName: String): String {
+    val workbook = partText(parts, "xl/workbook.xml")
+    val rels = partText(parts, "xl/_rels/workbook.xml.rels")
+    val sheetRe = Regex("""<sheet\b[^>]*>""")
+    for (m in sheetRe.findAll(workbook)) {
+        val tag = m.value
+        val name = Regex("""\bname="([^"]*)"""").find(tag)?.groupValues?.get(1)
+            ?.let { it.replace("&quot;", "\"").replace("&amp;", "&") }
+        if (name != sheetName) continue
+        val rid = Regex("""\br:id="([^"]*)"""").find(tag)?.groupValues?.get(1)
+            ?: throw IllegalStateException("sheet $sheetName has no r:id")
+        val rel = Regex("""<Relationship\b[^>]*\bId="${Regex.escape(rid)}"[^>]*>""").find(rels)?.value
+            ?: throw IllegalStateException("sheet relationship $rid missing")
+        val target = Regex("""\bTarget="([^"]*)"""").find(rel)?.groupValues?.get(1)
+            ?: throw IllegalStateException("sheet target missing")
+        return if (target.startsWith("/")) target.trimStart('/')
+            else "xl/" + target.removePrefix("./")
+    }
+    throw IllegalStateException("sheet not found: $sheetName")
+}
+
+private fun applyNamedRange(parts: MutableMap<String, ByteArray>,
+                            op: PackageOp.NamedRangeCreate) {
+    require(validDefinedName(op.name)) { "invalid name: use letters, digits, _ or ." }
+    val range = normalizeRange(op.range)
+        ?: throw IllegalArgumentException("invalid range: ${op.range}")
+    // Confirm the sheet exists before writing anything.
+    sheetPartByName(parts, op.sheetName)
+    val quotedSheet = "'" + op.sheetName.replace("'", "''") + "'"
+    val refersTo = "$quotedSheet!$range"
+    var workbook = partText(parts, "xl/workbook.xml")
+    val entry = """<definedName name="${xmlEscape(op.name.trim())}">""" +
+        xmlEscape(refersTo) + "</definedName>"
+    // Replace only a workbook-scoped same-name definition; sheet-scoped
+    // names (localSheetId, print areas) must survive untouched.
+    val existing = Regex(
+        """<definedName\b(?![^>]*\blocalSheetId=)[^>]*\bname="${Regex.escape(op.name.trim())}"[^>]*>[^<]*</definedName>""",
+        RegexOption.IGNORE_CASE)
+    workbook = when {
+        existing.containsMatchIn(workbook) -> existing.replace(workbook) { entry }
+        workbook.contains("</definedNames>") ->
+            workbook.replace("</definedNames>", "$entry</definedNames>")
+        workbook.contains("<definedNames/>") ->
+            workbook.replace("<definedNames/>", "<definedNames>$entry</definedNames>")
+        else -> {
+            val anchors = listOf("<calcPr", "<oleSize", "<customWorkbookViews",
+                "<pivotCaches", "<smartTagPr", "<smartTagTypes", "<webPublishing",
+                "<fileRecoveryPr", "<webPublishObjects", "<extLst", "</workbook>")
+            val anchor = anchors.firstOrNull { workbook.contains(it) } ?: "</workbook>"
+            workbook.replaceFirst(anchor,
+                "<definedNames>$entry</definedNames>" + anchor)
+        }
+    }
+    putText(parts, "xl/workbook.xml", workbook)
+}
+
+val CONDITIONAL_OPERATORS = listOf(
+    "greaterThan" to "Greater than", "lessThan" to "Less than",
+    "greaterThanOrEqual" to "Greater or equal",
+    "lessThanOrEqual" to "Less or equal",
+    "equal" to "Equal to", "notEqual" to "Not equal to",
+    "between" to "Between", "notBetween" to "Not between",
+)
+
+private fun applyConditional(parts: MutableMap<String, ByteArray>,
+                             op: PackageOp.ConditionalFormat) {
+    require(op.operator in CONDITIONAL_OPERATORS.map { it.first }) {
+        "unknown operator ${op.operator}" }
+    val range = normalizeRange(op.range)?.replace("$", "")
+        ?: throw IllegalArgumentException("invalid range: ${op.range}")
+    val v1 = op.value.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+        ?: throw IllegalArgumentException("value must be a number")
+    val needsSecond = op.operator in listOf("between", "notBetween")
+    val v2 = if (needsSecond) op.value2.trim().toDoubleOrNull()?.takeIf { it.isFinite() }
+        ?: throw IllegalArgumentException("second value must be a number") else null
+    val fill = op.fillRgb.trim().uppercase().removePrefix("#")
+    require(Regex("""^[0-9A-F]{6}$""").matches(fill)) { "fill must be RRGGBB" }
+
+    // dxf style in xl/styles.xml (create styles part entries if absent).
+    var styles = parts["xl/styles.xml"]?.toString(Charsets.UTF_8)
+        ?: throw IllegalStateException("workbook has no styles part")
+    val dxf = """<dxf><fill><patternFill><bgColor rgb="FF$fill"/></patternFill></fill></dxf>"""
+    val dxfId: Int
+    val dxfsOpen = Regex("""<dxfs\b[^>]*>""").find(styles)
+    val dxfsSelf = Regex("""<dxfs\b[^>]*/>""").find(styles)
+    when {
+        dxfsOpen != null && !dxfsOpen.value.endsWith("/>") -> {
+            val inner = styles.substring(dxfsOpen.range.last + 1,
+                styles.indexOf("</dxfs>"))
+            dxfId = Regex("<dxf[\\s>]").findAll(inner).count()
+            styles = styles.replace(dxfsOpen.value,
+                "<dxfs count=\"" + (dxfId + 1) + "\">")
+            styles = styles.replace("</dxfs>", "$dxf</dxfs>")
+        }
+        dxfsSelf != null -> {
+            dxfId = 0
+            styles = styles.replace(dxfsSelf.value,
+                """<dxfs count="1">$dxf</dxfs>""")
+        }
+        else -> {
+            dxfId = 0
+            val anchors = listOf("<tableStyles", "<colors", "<extLst",
+                "</styleSheet>")
+            val anchor = anchors.firstOrNull { styles.contains(it) }
+                ?: "</styleSheet>"
+            styles = styles.replaceFirst(anchor,
+                """<dxfs count="1">$dxf</dxfs>""" + anchor)
+        }
+    }
+    putText(parts, "xl/styles.xml", styles)
+
+    val sheetPart = sheetPartByName(parts, op.sheetName)
+    var sheet = partText(parts, sheetPart)
+    val priority = (parts.entries
+        .filter { it.key.startsWith("xl/worksheets/") && it.key.endsWith(".xml") }
+        .flatMap { Regex("""\bpriority="([0-9]+)"""")
+            .findAll(it.value.toString(Charsets.UTF_8))
+            .mapNotNull { m -> m.groupValues[1].toIntOrNull() } }
+        .maxOrNull() ?: 0) + 1
+    val formulas = "<formula>$v1</formula>" +
+        if (v2 != null) "<formula>$v2</formula>" else ""
+    val rule = """<conditionalFormatting sqref="$range">""" +
+        """<cfRule type="cellIs" dxfId="$dxfId" priority="$priority" """ +
+        """operator="${op.operator}">$formulas</cfRule></conditionalFormatting>"""
+    // Schema order: conditionalFormatting sits after mergeCells and
+    // before hyperlinks/printOptions/pageMargins/drawing/tableParts.
+    val anchors = listOf("<dataValidations", "<hyperlinks", "<printOptions",
+        "<pageMargins", "<pageSetup", "<headerFooter", "<rowBreaks",
+        "<colBreaks", "<customSheetProperties", "<cellWatches",
+        "<ignoredErrors", "<smartTags", "<drawing", "<legacyDrawing",
+        "<legacyDrawingHF", "<picture", "<oleObjects", "<controls",
+        "<webPublishItems", "<tableParts", "<extLst", "</worksheet>")
+    val anchor = anchors.firstOrNull { sheet.contains(it) } ?: "</worksheet>"
+    sheet = sheet.replaceFirst(anchor, rule + anchor)
+    putText(parts, sheetPart, sheet)
+}
+
+// ---- PPTX helpers ----
+
+private fun slidePartByIndex(parts: Map<String, ByteArray>, index: Int): String {
+    val pres = partText(parts, "ppt/presentation.xml")
+    val rels = partText(parts, "ppt/_rels/presentation.xml.rels")
+    val ids = Regex("""<p:sldId\b[^>]*\br:id="([^"]*)"""")
+        .findAll(pres).map { it.groupValues[1] }.toList()
+    require(index in ids.indices) { "slide ${index + 1} out of range" }
+    val rid = ids[index]
+    val rel = Regex("""<Relationship\b[^>]*\bId="${Regex.escape(rid)}"[^>]*>""").find(rels)?.value
+        ?: throw IllegalStateException("slide relationship $rid missing")
+    val target = Regex("""\bTarget="([^"]*)"""").find(rel)?.groupValues?.get(1)
+        ?: throw IllegalStateException("slide target missing")
+    return if (target.startsWith("/")) target.trimStart('/')
+        else "ppt/" + target.removePrefix("./")
+}
+
+val SLIDE_TRANSITIONS = listOf(
+    "none" to "None", "fade" to "Fade", "push" to "Push",
+    "wipe" to "Wipe", "split" to "Split", "cover" to "Cover",
+    "cut" to "Cut", "dissolve" to "Dissolve", "wheel" to "Wheel",
+)
+
+private fun transitionXml(kind: String): String? = when (kind) {
+    "none" -> null
+    "fade" -> """<p:transition spd="med"><p:fade thruBlk="1"/></p:transition>"""
+    "push" -> """<p:transition spd="med"><p:push/></p:transition>"""
+    "wipe" -> """<p:transition spd="med"><p:wipe/></p:transition>"""
+    "split" -> """<p:transition spd="med"><p:split orient="horz" dir="out"/></p:transition>"""
+    "cover" -> """<p:transition spd="med"><p:cover/></p:transition>"""
+    "cut" -> """<p:transition spd="slow"><p:cut thruBlk="1"/></p:transition>"""
+    "dissolve" -> """<p:transition spd="med"><p:dissolve/></p:transition>"""
+    "wheel" -> """<p:transition spd="med"><p:wheel spokes="4"/></p:transition>"""
+    else -> throw IllegalArgumentException("unknown transition $kind")
+}
+
+private fun applySlideTransition(parts: MutableMap<String, ByteArray>,
+                                 op: PackageOp.SlideTransition) {
+    val slidePart = slidePartByIndex(parts, op.slideIndex)
+    var slide = partText(parts, slidePart)
+    // Drop any existing transition (plain or mc:AlternateContent form).
+    slide = slide.replace(
+        Regex("""<mc:AlternateContent>.*?</mc:AlternateContent>""",
+            RegexOption.DOT_MATCHES_ALL)) { m ->
+        if (m.value.contains("<p:transition")) "" else m.value
+    }
+    slide = slide.replace(
+        Regex("""<p:transition\b[^>]*(/>|>.*?</p:transition>)""",
+            RegexOption.DOT_MATCHES_ALL), "")
+    val xml = transitionXml(op.kind)
+    if (xml != null) {
+        // Schema order: cSld, clrMapOvr, transition, timing.
+        check(slide.contains("</p:cSld>")) { "slide has no cSld" }
+        slide = if (slide.contains("</p:clrMapOvr>"))
+            slide.replaceFirst("</p:clrMapOvr>", "</p:clrMapOvr>$xml")
+        else slide.replaceFirst("</p:cSld>", "</p:cSld>$xml")
+    }
+    putText(parts, slidePart, slide)
+}
+
+val SLIDE_SHAPES = listOf(
+    "rect" to "Rectangle", "roundRect" to "Rounded rectangle",
+    "ellipse" to "Ellipse", "triangle" to "Triangle",
+    "diamond" to "Diamond", "rightArrow" to "Arrow",
+    "line" to "Line", "textbox" to "Text box",
+)
+
+private fun applySlideShape(parts: MutableMap<String, ByteArray>,
+                            op: PackageOp.SlideShape) {
+    require(op.kind in SLIDE_SHAPES.map { it.first }) { "unknown shape ${op.kind}" }
+    val fill = op.fillRgb.trim().uppercase().removePrefix("#")
+    require(Regex("""^[0-9A-F]{6}$""").matches(fill)) { "fill must be RRGGBB" }
+    val slidePart = slidePartByIndex(parts, op.slideIndex)
+    var slide = partText(parts, slidePart)
+    if (slide.contains("<p:spTree/>"))
+        slide = slide.replace("<p:spTree/>", "<p:spTree></p:spTree>")
+    check(slide.contains("</p:spTree>")) { "slide has no shape tree" }
+    val nextId = (Regex("""<p:cNvPr\b[^>]*\bid="([0-9]+)"""").findAll(slide)
+        .mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull() ?: 1) + 1
+    val text = xmlEscape(op.text.trim().take(500))
+    val textBody = if (text.isEmpty() && op.kind != "textbox") ""
+        else """<p:txBody><a:bodyPr wrap="square"><a:normAutofit/></a:bodyPr>""" +
+            """<a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r>""" +
+            """<a:rPr lang="en-US" sz="1800"/><a:t>$text</a:t></a:r></a:p></p:txBody>"""
+    // Centered default placement (EMU; 914400 per inch).
+    val xfrm = """<a:xfrm><a:off x="2743200" y="2286000"/>""" +
+        """<a:ext cx="3657600" cy="1828800"/></a:xfrm>"""
+    val shape = if (op.kind == "line") {
+        """<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="$nextId" name="GryShelf Line $nextId"/>""" +
+        """<p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>$xfrm""" +
+        """<a:prstGeom prst="line"><a:avLst/></a:prstGeom>""" +
+        """<a:ln w="38100"><a:solidFill><a:srgbClr val="$fill"/></a:solidFill></a:ln>""" +
+        """</p:spPr></p:cxnSp>"""
+    } else if (op.kind == "textbox") {
+        """<p:sp><p:nvSpPr><p:cNvPr id="$nextId" name="GryShelf Text $nextId"/>""" +
+        """<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>$xfrm""" +
+        """<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>""" +
+        textBody + "</p:sp>"
+    } else {
+        """<p:sp><p:nvSpPr><p:cNvPr id="$nextId" name="GryShelf Shape $nextId"/>""" +
+        """<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$xfrm""" +
+        """<a:prstGeom prst="${op.kind}"><a:avLst/></a:prstGeom>""" +
+        """<a:solidFill><a:srgbClr val="$fill"/></a:solidFill>""" +
+        """<a:ln><a:solidFill><a:srgbClr val="$fill"/></a:solidFill></a:ln></p:spPr>""" +
+        textBody + "</p:sp>"
+    }
+    slide = slide.replaceFirst("</p:spTree>", "$shape</p:spTree>")
+    putText(parts, slidePart, slide)
+}
+
+private fun applySlideBackground(parts: MutableMap<String, ByteArray>,
+                                 op: PackageOp.SlideBackground) {
+    val fill = op.fillRgb.trim().uppercase().removePrefix("#")
+    require(Regex("""^[0-9A-F]{6}$""").matches(fill)) { "fill must be RRGGBB" }
+    val slidePart = slidePartByIndex(parts, op.slideIndex)
+    var slide = partText(parts, slidePart)
+    slide = slide.replace(
+        Regex("""<p:bg>.*?</p:bg>""", RegexOption.DOT_MATCHES_ALL), "")
+    val bg = """<p:bg><p:bgPr><a:solidFill><a:srgbClr val="$fill"/>""" +
+        """</a:solidFill><a:effectLst/></p:bgPr></p:bg>"""
+    // p:bg is the first child of p:cSld.
+    if (Regex("""<p:cSld\b[^>]*/>""").containsMatchIn(slide))
+        slide = slide.replace(Regex("""<p:cSld(\b[^>]*)/>""")) {
+            "<p:cSld" + it.groupValues[1] + "></p:cSld>" }
+    val csld = Regex("""<p:cSld\b[^>]*>""").find(slide)
+        ?: throw IllegalStateException("slide has no cSld")
+    slide = slide.replaceRange(csld.range.last + 1, csld.range.last + 1, bg)
+    putText(parts, slidePart, slide)
+}
+
+/**
+ * Apply [op] to the saved package at [file] in place, atomically.
+ * Throws with a user-readable message on invalid input; the file is
+ * untouched unless the rewritten package validates.
+ */
+fun applyPackageOp(file: File, op: PackageOp) {
+    val parts = readZip(file)
+    when (op) {
+        is PackageOp.NamedRangeCreate -> applyNamedRange(parts, op)
+        is PackageOp.ConditionalFormat -> applyConditional(parts, op)
+        is PackageOp.SlideTransition -> applySlideTransition(parts, op)
+        is PackageOp.SlideShape -> applySlideShape(parts, op)
+        is PackageOp.SlideBackground -> applySlideBackground(parts, op)
+    }
+    writeZipAtomic(file, parts)
+}
