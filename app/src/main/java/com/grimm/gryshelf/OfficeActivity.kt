@@ -456,6 +456,12 @@ class OfficeActivity : ComponentActivity() {
             """"FamilyName":{"type":"string","value":"ParagraphStyles"}}"""
     }
 
+    private fun unoNameIndex(name: String, index: Int): String {
+        val esc = name.replace("\\", "\\\\").replace("\"", "\\\"")
+        return """{"Name":{"type":"string","value":"$esc"},""" +
+            """"Index":{"type":"long","value":$index}}"""
+    }
+
     @Composable
     private fun PanelRow(label: String, content: @Composable RowScope.() -> Unit) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -498,6 +504,8 @@ class OfficeActivity : ComponentActivity() {
     private fun FormatPanel(ext: String, onExportPdf: () -> Unit,
                             onWordCount: () -> Unit) {
         val st = EditBus.states
+        var renameSheet by remember { mutableStateOf<String?>(null) }
+        var confirmDeleteSheet by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxWidth().heightIn(max = 264.dp)
             .verticalScroll(rememberScrollState())) {
             if (ext == "docx") {
@@ -583,8 +591,136 @@ class OfficeActivity : ComponentActivity() {
                     ToolBtn("Words", "Word count") { onWordCount() }
                 }
             }
+            if (ext == "xlsx") {
+                PanelRow("Fill") {
+                    for ((name, color, rgb) in highlightColors) {
+                        Swatch("Cell fill $name", color, rgb) {
+                            EditBus.uno(".uno:BackgroundColor",
+                                unoLong("BackgroundColor", it))
+                        }
+                    }
+                    ToolBtn("None", "Remove cell fill") {
+                        EditBus.uno(".uno:BackgroundColor",
+                            unoLong("BackgroundColor", -1L))
+                    }
+                }
+                PanelRow("Align") {
+                    ToolBtn("Left", "Align left", st[".uno:LeftPara"] == true) {
+                        EditBus.uno(".uno:LeftPara")
+                    }
+                    ToolBtn("Center", "Align center", st[".uno:CenterPara"] == true) {
+                        EditBus.uno(".uno:CenterPara")
+                    }
+                    ToolBtn("Right", "Align right", st[".uno:RightPara"] == true) {
+                        EditBus.uno(".uno:RightPara")
+                    }
+                    ToolBtn("Justify", "Justify", st[".uno:JustifyPara"] == true) {
+                        EditBus.uno(".uno:JustifyPara")
+                    }
+                }
+                PanelRow("Cells") {
+                    ToolBtn("Merge", "Merge or unmerge cells",
+                        st[".uno:ToggleMergeCells"] == true) {
+                        EditBus.structuralUno(".uno:ToggleMergeCells")
+                    }
+                    ToolBtn("Freeze", "Freeze panes at cell",
+                        st[".uno:FreezePanes"] == true) {
+                        EditBus.structuralUno(".uno:FreezePanes")
+                    }
+                    ToolBtn("Freeze row", "Freeze top row") {
+                        EditBus.structuralUno(".uno:FreezePanesRow")
+                    }
+                    ToolBtn("Freeze col", "Freeze first column") {
+                        EditBus.structuralUno(".uno:FreezePanesColumn")
+                    }
+                }
+                PanelRow("Row") {
+                    ToolBtn("Insert above", "Insert row above") {
+                        EditBus.structuralUno(".uno:InsertRowsBefore")
+                    }
+                    ToolBtn("Insert below", "Insert row below") {
+                        EditBus.structuralUno(".uno:InsertRowsAfter")
+                    }
+                    ToolBtn("Delete row", "Delete row") {
+                        EditBus.structuralUno(".uno:DeleteRows")
+                    }
+                }
+                PanelRow("Column") {
+                    ToolBtn("Insert left", "Insert column left") {
+                        EditBus.structuralUno(".uno:InsertColumnsBefore")
+                    }
+                    ToolBtn("Insert right", "Insert column right") {
+                        EditBus.structuralUno(".uno:InsertColumnsAfter")
+                    }
+                    ToolBtn("Delete col", "Delete column") {
+                        EditBus.structuralUno(".uno:DeleteColumns")
+                    }
+                }
+                PanelRow("Sheet") {
+                    ToolBtn("Add sheet", "Add sheet") {
+                        var n = EditBus.partCount + 1
+                        while ("Sheet$n" in EditBus.partNames) n++
+                        EditBus.structuralUno(".uno:Insert",
+                            unoNameIndex("Sheet$n", EditBus.partCount),
+                            goToPart = EditBus.partCount)
+                    }
+                    ToolBtn("Rename", "Rename sheet") {
+                        renameSheet = EditBus.partNames
+                            .getOrElse(EditBus.partIndex) { "" }
+                    }
+                    ToolBtn("Delete sheet", "Delete sheet") {
+                        if (EditBus.partCount > 1) confirmDeleteSheet = true
+                    }
+                }
+            }
             PanelRow("File") {
                 ToolBtn("Export PDF", "Export as PDF") { onExportPdf() }
+            }
+        }
+        renameSheet?.let { current ->
+            var draft by remember(current) { mutableStateOf(current) }
+            DialogueWindow("Rename sheet", onDismiss = { renameSheet = null }) {
+                Spacer(Modifier.height(10.dp))
+                Column {
+                    BasicTextField(draft, { draft = it },
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .padding(vertical = 10.dp)
+                            .semantics { contentDescription = "Sheet name" },
+                        textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                        cursorBrush = SolidColor(T.accent), singleLine = true)
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { renameSheet = null }
+                    DialogIconAction(GIcon.Check, "Rename", tint = T.accent, bold = true) {
+                        val name = draft.trim()
+                        if (name.isNotEmpty() && name !in EditBus.partNames) {
+                            EditBus.structuralUno(".uno:Name",
+                                unoNameIndex(name, EditBus.partIndex),
+                                goToPart = EditBus.partIndex)
+                        }
+                        renameSheet = null
+                    }
+                }
+            }
+        }
+        if (confirmDeleteSheet) {
+            val name = EditBus.partNames.getOrElse(EditBus.partIndex) { "this sheet" }
+            DialogueWindow("Delete sheet",
+                "Delete $name? Undo can bring it back before saving.",
+                onDismiss = { confirmDeleteSheet = false }) {
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { confirmDeleteSheet = false }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Trash, "Delete", tint = T.danger) {
+                        confirmDeleteSheet = false
+                        EditBus.structuralUno(".uno:Remove",
+                            """{"Index":{"type":"long","value":${EditBus.partIndex}}}""",
+                            goToPart = EditBus.partIndex)
+                    }
+                }
             }
         }
         Hairline()
