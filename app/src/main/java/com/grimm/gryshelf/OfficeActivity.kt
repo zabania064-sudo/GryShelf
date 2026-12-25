@@ -134,7 +134,7 @@ class OfficeActivity : ComponentActivity() {
                                     mime.contains("bmp") -> "bmp"
                                     else -> "png"
                                 }
-                                val dest = File(cacheDir, "insert-image.$ext")
+                                val dest = File.createTempFile("insert-image-", ".$ext", cacheDir)
                                 var total = 0L
                                 contentResolver.openInputStream(uri)?.use { input ->
                                     dest.outputStream().use { out ->
@@ -517,7 +517,10 @@ class OfficeActivity : ComponentActivity() {
                             .semantics { role = Role.Button; contentDescription = "Next slide" })
                     }
                     Row(Modifier.align(androidx.compose.ui.Alignment.BottomCenter)
-                        .padding(12.dp),
+                        .padding(12.dp)
+                        .background(T.bg.copy(alpha = 0.85f),
+                            androidx.compose.foundation.shape.RoundedCornerShape(999.dp))
+                        .padding(horizontal = 14.dp, vertical = 2.dp),
                         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Txt("${EditBus.partIndex + 1} / ${EditBus.partCount}", 13, Paper, bold = true)
                         Spacer(Modifier.width(16.dp))

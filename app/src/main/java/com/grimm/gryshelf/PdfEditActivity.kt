@@ -11,6 +11,8 @@ import android.os.ParcelFileDescriptor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -158,20 +160,21 @@ class PdfEditActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val path = intent.getStringExtra("file") ?: run { finish(); return }
         val title = intent.getStringExtra("title") ?: File(path).name
+        val docUri = intent.getStringExtra("docUri") ?: ""
         val file = File(path)
         PDFBoxResourceLoader.init(applicationContext)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(
                 background = T.bg, surface = T.s1, onSurface = T.text,
                 primary = T.accent, onPrimary = T.onAccent)) {
-                PdfEditScreen(file, title) { finish() }
+                PdfEditScreen(file, title, docUri) { finish() }
             }
         }
     }
 }
 
 @Composable
-private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
+private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     var page by remember { mutableIntStateOf(0) }
     var count by remember { mutableIntStateOf(0) }
@@ -214,6 +217,62 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     val dirty = pending.isNotEmpty() || fieldValues.isNotEmpty() ||
         annotDeletes.isNotEmpty() || annotEdits.isNotEmpty() ||
         (flatten && fields.isNotEmpty())
+    // Checker fix (0.9.3): compress/extract wrote beside the working
+    // file, which for content:// originals is an invisible cache copy.
+    // Deliver via SAF picker for those, beside the file otherwise.
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var pendingPdfExport by remember { mutableStateOf<Pair<File, String>?>(null) }
+    val pdfExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
+        val pendingExport = pendingPdfExport; pendingPdfExport = null
+        if (uri == null || pendingExport == null) {
+            if (pendingExport != null) msg = "Export cancelled"
+        } else {
+            msg = "Exporting..."
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        ctx.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                            pendingExport.first.inputStream().use { it.copyTo(out) }
+                        } ?: throw IllegalStateException("no output stream")
+                        true
+                    } catch (t: Throwable) { false }
+                }
+                msg = if (ok) "Exported ${pendingExport.second}"
+                      else "Export failed: destination not writable"
+            }
+        }
+    }
+    fun deliverPdf(temp: File, suggested: String, doneMsg: String) {
+        val scheme = docUri.takeIf { it.isNotBlank() }
+            ?.let { android.net.Uri.parse(it).scheme }
+        if (scheme != null && scheme != "file") {
+            pendingPdfExport = temp to suggested
+            try { pdfExportLauncher.launch(suggested) }
+            catch (t: Throwable) {
+                pendingPdfExport = null
+                msg = "Export failed: no destination picker available"
+            }
+        } else {
+            scope.launch {
+                val out = withContext(Dispatchers.IO) {
+                    try {
+                        val base = suggested.removeSuffix(".pdf")
+                        var dest = File(file.parentFile, suggested)
+                        var n = 1
+                        while (dest.exists()) {
+                            dest = File(file.parentFile, "$base-$n.pdf"); n++
+                        }
+                        temp.copyTo(dest)
+                        check(dest.length() > 0) { "empty export" }
+                        dest.name
+                    } catch (t: Throwable) { null }
+                }
+                msg = if (out != null) doneMsg.replace("{name}", out)
+                      else "Export failed: destination not writable"
+            }
+        }
+    }
 
     fun toPdf(o: Offset): Offset {
         val sx = pagePts.width / boxSize.width.coerceAtLeast(1)
@@ -311,6 +370,8 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         val flattenSnapshot = flatten
         val deleteSnapshot = annotDeletes
         val editSnapshot = annotEdits
+        System.clearProperty("gryshelf.annotSkipped")
+        System.clearProperty("gryshelf.fieldSkipped")
         saving = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -437,7 +498,8 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             for ((ref, newText) in editSnapshot.filterKeys { it.page == pgIndex }) {
                                 val target = current.getOrNull(ref.index)
                                 if (target != null && (target.subtype ?: "Annot") == ref.subtype &&
-                                    rectKey(target.rectangle) == ref.rectKey) {
+                                    rectKey(target.rectangle) == ref.rectKey &&
+                                    (target.contents ?: "") == ref.contents) {
                                     target.contents = newText
                                 } else annotSkipped++
                             }
@@ -516,6 +578,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
     // focused field, in-progress gesture), the op aborts before the
     // file is replaced instead of shifting marks or clobbering nav.
     // Page/reload state is applied back on the main thread only.
+    var extractTemp: Pair<File, String>? = null
     fun pageOp(op: String) {
         if (saving) return
         if (searching) { msg = "Wait for the search to finish, then change pages."; return }
@@ -532,11 +595,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 try {
                     if (op == "extract") {
                         val base = file.nameWithoutExtension
-                        var dest = File(file.parentFile, "$base-p${opPage + 1}.pdf")
-                        var n = 1
-                        while (dest.exists()) {
-                            dest = File(file.parentFile, "$base-p${opPage + 1}-$n.pdf"); n++
-                        }
+                        val dest = File(ctx.cacheDir, "extract-$base-p${opPage + 1}.pdf")
                         PDDocument.load(file).use { doc ->
                             if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
                             PDDocument().use { out ->
@@ -545,8 +604,9 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             }
                         }
                         check(dest.length() > 0) { "empty output" }
+                        extractTemp = dest to "$base-p${opPage + 1}.pdf"
                         return@withContext Triple(
-                            "Extracted page ${opPage + 1} to ${dest.name}" +
+                            "Extracted page ${opPage + 1}" +
                                 if (wasDirty) " (unsaved marks not included)" else "", -1, false)
                     }
                     val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
@@ -607,6 +667,10 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                 }
             }
             saving = false; msg = outcome.first
+            extractTemp?.let { (temp, suggested) ->
+                extractTemp = null
+                deliverPdf(temp, suggested, outcome.first + " to {name}")
+            }
             if (outcome.third) {
                 // Pagination changed: old search hits are stale.
                 searchResults = emptyList()
@@ -624,9 +688,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
             val result = withContext(Dispatchers.IO) {
                 try {
                     val base = file.nameWithoutExtension
-                    var dest = File(file.parentFile, "$base-compressed.pdf")
-                    var n = 1
-                    while (dest.exists()) { dest = File(file.parentFile, "$base-compressed-$n.pdf"); n++ }
+                    val dest = File(ctx.cacheDir, "compress-$base.pdf")
                     var downscaled = 0
                     PDDocument.load(file).use { doc ->
                         if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
@@ -652,16 +714,20 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     val before = file.length(); val after = dest.length()
                     if (after <= 0 || after >= before) {
                         dest.delete()
-                        "Already optimized: compressed copy was not smaller " +
-                            "(${before / 1024} KB), nothing kept."
+                        ("Already optimized: compressed copy was not smaller " +
+                            "(${before / 1024} KB), nothing kept.") to null
                     } else {
-                        "Compressed copy ${dest.name}: ${before / 1024} KB to " +
+                        ("Compressed copy {name}: ${before / 1024} KB to " +
                             "${after / 1024} KB" +
-                            if (downscaled > 0) " ($downscaled image(s) downscaled)" else ""
+                            if (downscaled > 0) " ($downscaled image(s) downscaled)" else "") to
+                            (dest to "$base-compressed.pdf")
                     }
-                } catch (t: Throwable) { "Compress failed: ${t.message}" }
+                } catch (t: Throwable) { "Compress failed: ${t.message}" to null }
             }
-            saving = false; msg = result
+            saving = false
+            val deliver = result.second
+            if (deliver != null) deliverPdf(deliver.first, deliver.second, result.first)
+            else msg = result.first
         }
     }
 
@@ -676,6 +742,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                         if (doc.isEncrypted) return@use emptyList<Pending>()
                         val out = mutableListOf<Pending>()
                         for (i in 0 until minOf(doc.numberOfPages, 200)) {
+                            if (doc.getPage(i).rotation % 360 != 0) continue
                             val pageHeight = doc.getPage(i).mediaBox.height
                             val quads = mutableListOf<PDRectangle>()
                             for (line in pageTextLines(doc, i)) {
@@ -718,11 +785,16 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
 
     // Snap a dragged highlight rect to the words it covers.
     fun snapHighlight(pageIndex: Int, rect: PDRectangle) {
+        if (searching || saving) return
+        searching = true
         scope.launch {
             val quads = withContext(Dispatchers.IO) {
                 try {
                     PDDocument.load(file).use { doc ->
                         if (pageIndex !in 0 until doc.numberOfPages) return@use emptyList()
+                        // TextPosition coords are direction-adjusted;
+                        // quad conversion assumes unrotated pages.
+                        if (doc.getPage(pageIndex).rotation % 360 != 0) return@use emptyList()
                         val pageHeight = doc.getPage(pageIndex).mediaBox.height
                         // Rect is bottom-left origin; text lines are
                         // top-left. Convert the band.
@@ -740,6 +812,7 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                     }
                 } catch (t: Throwable) { emptyList() }
             }
+            searching = false
             if (quads.isEmpty()) {
                 pending = pending + Pending.Highlight(pageIndex, rect)
                 msg = "No text under that area; plain highlight placed."
@@ -777,11 +850,11 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
         }
     }
 
-    BackHandler { if (!saving) { if (dirty) confirmClose = true else onClose() } }
+    BackHandler { if (!saving) { if (dirty || searching) confirmClose = true else onClose() } }
     Box(Modifier.fillMaxSize().background(T.bg)) {
         Column(Modifier.fillMaxSize().padding(8.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                IconBtn(GIcon.Back, "Return") { if (dirty) confirmClose = true else onClose() }
+                IconBtn(GIcon.Back, "Return") { if (dirty || searching) confirmClose = true else onClose() }
                 Column(Modifier.weight(1f)) {
                     Txt(title + if (dirty) " •" else "", Tok.editorTitle, Paper, bold = true, maxLines = 1)
                 }
@@ -874,11 +947,14 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             var thumb by remember(i, reloadTick) { mutableStateOf<Bitmap?>(null) }
                             LaunchedEffect(i, reloadTick) {
                                 thumb = withContext(Dispatchers.IO) {
+                                    var fd: ParcelFileDescriptor? = null
+                                    var renderer: PdfRenderer? = null
+                                    var pg: PdfRenderer.Page? = null
                                     try {
-                                        val fd = ParcelFileDescriptor.open(
+                                        fd = ParcelFileDescriptor.open(
                                             file, ParcelFileDescriptor.MODE_READ_ONLY)
-                                        val renderer = PdfRenderer(fd)
-                                        val pg = renderer.openPage(i)
+                                        renderer = PdfRenderer(fd)
+                                        pg = renderer.openPage(i)
                                         val w = 144
                                         val h = (w.toFloat() * pg.height / pg.width)
                                             .toInt().coerceIn(1, 400)
@@ -887,9 +963,12 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                                         bmp.eraseColor(android.graphics.Color.WHITE)
                                         pg.render(bmp, null, null,
                                             PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                        pg.close(); renderer.close(); fd.close()
                                         bmp
-                                    } catch (t: Throwable) { null }
+                                    } catch (t: Throwable) { null } finally {
+                                        try { pg?.close() } catch (_: Throwable) {}
+                                        try { renderer?.close() } catch (_: Throwable) {}
+                                        try { fd?.close() } catch (_: Throwable) {}
+                                    }
                                 }
                             }
                             Column(
@@ -970,9 +1049,12 @@ private fun PdfEditScreen(file: File, title: String, onClose: () -> Unit) {
                             DialogIconAction(GIcon.Trash,
                                 if (queuedDelete) "Undo delete" else "Delete",
                                 tint = T.danger) {
-                                if (!saving) annotDeletes =
-                                    if (queuedDelete) annotDeletes - ref
-                                    else annotDeletes + ref
+                                if (!saving) {
+                                    if (!queuedDelete) annotEdits = annotEdits - ref
+                                    annotDeletes =
+                                        if (queuedDelete) annotDeletes - ref
+                                        else annotDeletes + ref
+                                }
                             }
                         }
                         Hairline()

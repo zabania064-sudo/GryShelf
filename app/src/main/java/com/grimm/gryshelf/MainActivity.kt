@@ -1098,7 +1098,8 @@ fun EditorScreen(db: Db, doc: Doc, onDone: () -> Unit) {
                         BgLog.log(ctx, "main", "launch pdf-edit")
                         pdfLauncher.launch(Intent(ctx, PdfEditActivity::class.java)
                             .putExtra("file", file!!.absolutePath)
-                            .putExtra("title", doc.displayTitle))
+                            .putExtra("title", doc.displayTitle)
+                            .putExtra("docUri", doc.uri))
                     }
                 }
                 Txt("Opening...", 14, Dim)
