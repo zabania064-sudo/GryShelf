@@ -86,7 +86,7 @@ object EditBus {
     var rangeAnchorSet by mutableStateOf(false)
     var presentTick by mutableIntStateOf(0)
     var presentDelta: Int = 0
-    fun presentAdvance(delta: Int) { presentDelta = delta; presentTick++ }
+    fun presentAdvance(delta: Int) { presentDelta = (presentDelta + delta).coerceIn(-2, 2); presentTick++ }
     // Freeze panes (v0.9.2): LOK tile paint ignores engine freeze, so
     // the client renders frozen strips itself. Keyed by ENGINE part
     // index -> (rows, cols). initialFreeze comes from the file's own
@@ -182,7 +182,7 @@ object EditBus {
         lastTickAt = 0L
         pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSyncRunnable = null
-        editing = false; markClean(); saving = false; packageBusy = false; status = ""
+        editing = false; markClean(); saving = false; packageBusy = false; status = ""; composingText = ""
         states = emptyMap(); cellFormula = ""; cellAddress = ""
         cursorRect = null; cellRect = null; selectionRects = emptyList()
         cursorVisible = false; docReady = false; document = null; format = null
@@ -493,7 +493,8 @@ object EditBus {
                 fun flushSegment() {
                     if (segment.isEmpty()) return
                     val seg = segment.toString(); segment.setLength(0)
-                    if (workbook) for (ch in seg) doc.keyChar(ch) else doc.pasteText(seg)
+                    if (workbook) for (ch in seg) doc.keyChar(ch)
+                    else if (!doc.pasteText(seg)) for (ch in seg.take(4000)) doc.keyChar(ch)
                 }
                 for (ch in normalized) {
                     when (ch) {
@@ -548,7 +549,7 @@ object EditBus {
         if (cellEditActive) return
         val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post {
-            try { doc.pasteText(text) } finally {
+            try { if (!doc.pasteText(text)) for (ch in text.take(4000)) doc.keyChar(ch) } finally {
                 BgLog.log("edit", "paste len=${text.length} done")
                 forceInvalidate("paste")
             }
@@ -565,7 +566,7 @@ object EditBus {
         val doc = document ?: run { status = "Still opening document..."; return }
         OfficeRenderer.post {
             try {
-                doc.pasteText(text)
+                if (!doc.pasteText(text)) for (ch in text.take(4000)) doc.keyChar(ch)
                 doc.key(KEY_RETURN, 0)
                 refreshCellFormulaFallback(doc)
             } finally {

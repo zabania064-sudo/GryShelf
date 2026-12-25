@@ -47,6 +47,7 @@ class DocInputView(context: Context) : View(context) {
         outAttrs.initialSelStart = 0
         outAttrs.initialSelEnd = 0
         BgLog.log("ime", "createInputConnection")
+        active?.flushComposing("restart")
         return DocInputConnection(this).also { active = it }
     }
 

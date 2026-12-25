@@ -200,6 +200,7 @@ internal object OfficeRenderer {
             }
             BgLog.log("office", "message callback registered")
             opened.initializeForRendering()
+            if (format == OfficeFormat.WORD) runCatching { opened.setPart(0) }
             var engineTotal = 1
             var allNames = listOf("")
             val parts = when (format) {
@@ -218,14 +219,32 @@ internal object OfficeRenderer {
             }
             var wordPages = if (format == OfficeFormat.WORD) readWordPages(opened.getPartPageRectangles())
                 else emptyList()
+            val synthesizedWordPage = format == OfficeFormat.WORD && wordPages.isEmpty()
             if (format == OfficeFormat.WORD && wordPages.isEmpty()) {
-                // Blank/new docs can yield no page rects; synthesize one
-                // page from document size instead of a permanently blank
-                // surface with docReady=true.
-                val w = opened.getDocumentWidth().coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
-                val h = opened.getDocumentHeight().coerceIn(1, Int.MAX_VALUE.toLong()).toInt()
-                BgLog.log("office", "word pages empty, synthesized ${w}x$h")
+                // Blank/new docs can yield no page rects AND degenerate
+                // document dims (0/1 twips): synthesizing from those gave
+                // a 1x1 page, so typed text painted nowhere visible.
+                // Fall back to A4 (blankDocx pgSz) unless dims are a
+                // plausible page, and place the caret at document start:
+                // a fresh LOK doc has no view cursor, so paste/key input
+                // had no insertion point until the user tapped the page.
+                val dw = opened.getDocumentWidth(); val dh = opened.getDocumentHeight()
+                val w = if (dw in 2000..100000) dw.toInt() else 11906
+                val h = if (dh in 2000..200000) dh.toInt() else 16838
+                BgLog.log("office", "word pages empty, synthesized ${w}x$h from ${dw}x$dh")
                 wordPages = listOf(IntRect(IntOffset.Zero, IntSize(w, h)))
+            }
+            if (format == OfficeFormat.WORD) {
+                // Fresh LOK doc has no view cursor: paste/key input is a
+                // silent no-op until an insertion point exists. Seed at
+                // document start on every Word open (no persisted caret).
+                runCatching {
+                    opened.postUnoCommand(".uno:GoToStartOfDoc", null, false)
+                    if (synthesizedWordPage) {
+                        opened.postMouseEvent(Document.MOUSE_EVENT_BUTTON_DOWN, 1500, 1500, 1, Document.MOUSE_BUTTON_LEFT, 0)
+                        opened.postMouseEvent(Document.MOUSE_EVENT_BUTTON_UP, 1500, 1500, 1, Document.MOUSE_BUTTON_LEFT, 0)
+                    }
+                }
             }
             return OfficeDocument(opened, directory, parts, wordPages, isPdf, hidden, engineTotal, allNames).also {
                 EditBus.document = it; EditBus.format = format
@@ -258,7 +277,7 @@ internal object OfficeRenderer {
             val fields = rectangle.split(',').mapNotNull { it.trim().toIntOrNull() }
             if (fields.size != 4) return@mapNotNull null
             val (left, top, width, height) = fields
-            if (left < 0 || top < 0 || width <= 0 || height <= 0 ||
+            if (left < 0 || top < 0 || width <= 10 || height <= 10 ||
                 left > Int.MAX_VALUE - width || top > Int.MAX_VALUE - height) return@mapNotNull null
             IntRect(IntOffset(left, top), IntSize(width, height))
         }
@@ -580,7 +599,7 @@ internal class OfficeDocument(
         document.postKeyEvent(Document.KEY_EVENT_PRESS, charCode, keyCode)
         document.postKeyEvent(Document.KEY_EVENT_RELEASE, charCode, keyCode)
     }
-    fun pasteText(text: String) { document.paste("text/plain;charset=utf-8", text) }
+    fun pasteText(text: String): Boolean = document.paste("text/plain;charset=utf-8", text)
     fun resetSelection() { document.resetSelection() }
     fun selectedText(): String = document.getTextSelection("text/plain;charset=utf-8").orEmpty()
     fun mouse(x: Int, y: Int, count: Int) {
@@ -982,7 +1001,7 @@ internal data class OfficeTile(val origin: IntOffset, val twips: IntSize, val pi
     val pixelCount: Int get() = pixels.width * pixels.height
 }
 
-private data class OfficeFrame(val tile: OfficeTile, val bitmap: ImageBitmap, val headers: OfficeGridHeaders?)
+private data class OfficeFrame(val tile: OfficeTile, val bitmap: ImageBitmap, val headers: OfficeGridHeaders?, val part: Int = -1)
 
 private const val SHARP_TILE_SIDE = 768
 private const val SHARP_CACHE_PIXELS = 48 * 1024 * 1024 / 4
@@ -1212,6 +1231,7 @@ private fun OfficePartSurface(
         var previews by remember(document, part) { mutableStateOf<List<OfficeFrame>>(emptyList()) }
         var settledTile by remember(viewport) { mutableStateOf<OfficeTile?>(null) }
         val latestTile by rememberUpdatedState(tile)
+        val latestOrigin by rememberUpdatedState(origin)
         val latestDirection by rememberUpdatedState(viewportState.value.direction)
         val latestScale by rememberUpdatedState(scale)
         val latestSharpScale by rememberUpdatedState(baseScale * rasterZoom)
@@ -1231,7 +1251,7 @@ private fun OfficePartSurface(
                 val frame = withContext(OfficeRenderer.dispatcher) {
                     val bitmap = document.render(part, requested).asImageBitmap()
                     val headers = if (isWorkbook) document.gridHeaders(requested) else null
-                    OfficeFrame(requested, bitmap, headers)
+                    OfficeFrame(requested, bitmap, headers, part)
                 }
                 BgLog.log("paint", "done tick=$tickAtStart origin=${requested.origin}")
                 return frame
@@ -1263,16 +1283,19 @@ private fun OfficePartSurface(
                     } else freezeFrames = emptyList()
                 }
                 var lastPainted: OfficeTile? = null
+                var lastStripOrigin: IntOffset? = null
                 if (tickAtStart > 0) {
                     val visible = latestTile
                     rendered = paint(visible)
-                    paintStrips(visible, IntOffset(origin.x.roundToInt(), origin.y.roundToInt()))
+                    paintStrips(visible, IntOffset(latestOrigin.x.roundToInt(), latestOrigin.y.roundToInt()))
+                    lastStripOrigin = IntOffset(latestOrigin.x.roundToInt(), latestOrigin.y.roundToInt())
                     lastPainted = visible
                     BgLog.log("paint", "direct visible tick=$tickAtStart swapped")
                 } else if (freezeW <= 0 && freezeH <= 0) {
                     freezeFrames = emptyList()
                 }
                 snapshotFlow { latestTile }.conflate().collect {
+                    val visOrigin = IntOffset(latestOrigin.x.roundToInt(), latestOrigin.y.roundToInt())
                     val covered = lastPainted?.let { lp ->
                         val mx = it.twips.width / 4; val my = it.twips.height / 4
                         lp.area.left <= it.area.left + mx && lp.area.top <= it.area.top + my &&
@@ -1281,7 +1304,14 @@ private fun OfficePartSurface(
                     } == true
                     if (it != lastPainted && !covered) {
                         rendered = paint(it); lastPainted = it
-                        paintStrips(it, IntOffset(origin.x.roundToInt(), origin.y.roundToInt()))
+                        paintStrips(it, visOrigin); lastStripOrigin = visOrigin
+                    } else if ((freezeW > 0 || freezeH > 0) && lastStripOrigin?.let {
+                            kotlin.math.abs(visOrigin.x - it.x) > 300 ||
+                            kotlin.math.abs(visOrigin.y - it.y) > 300
+                        } != false) {
+                        // Margin-covered scroll: main frame tracks origin,
+                        // frozen strips must repaint or columns ghost.
+                        paintStrips(it, visOrigin); lastStripOrigin = visOrigin
                     }
                 }
                 return@LaunchedEffect
@@ -1385,7 +1415,7 @@ private fun OfficePartSurface(
             }
         }
         val drawOrder = remember(sharpFrames) { sharpFrames.sortedBy { it.tile.rasterScale } }
-        val loading = if (isContinuous) drawOrder.isEmpty() else rendered == null
+        val loading = if (isContinuous) drawOrder.isEmpty() else rendered == null || rendered!!.part != part
         val tapTracker = remember { TapTracker() }
         var rangeAnchorPoint by remember { mutableStateOf<IntOffset?>(null) }
         // Cell overlay editor pan (v0.9.1): on edit entry, if the cell
@@ -1528,7 +1558,7 @@ private fun OfficePartSurface(
                 }
                 .pointerInput(documentSize, viewport, baseScale, freeze, freezeExtent, part) {
                     detectOfficeNavigation(
-                        slideAtFit = { format == OfficeFormat.SLIDES && viewportState.value.zoom == 1f },
+                        slideAtFit = { format == OfficeFormat.SLIDES && viewportState.value.zoom <= 1.01f },
                         onNavigate = { currentSlideSwipe(it) },
                         onTransform = ::transform,
                     )
@@ -1567,7 +1597,9 @@ private fun OfficePartSurface(
                         if (overlap.width > 0 && overlap.height > 0) drawFrame(sharp)
                     }
                 } else {
-                    frame?.let { drawFrame(it) }
+                    clipRect(gutter.width + freezeShiftX(scale), gutter.height + freezeShiftY(scale)) {
+                        frame?.let { drawFrame(it) }
+                    }
                     // Frozen strips pinned at gutter edge + divider.
                     for (strip in if (freezeW > 0 || freezeH > 0) freezeFrames else emptyList()) {
                         val left = if (strip.tile.origin.x == 0) gutter.width.toFloat()
@@ -1592,6 +1624,9 @@ private fun OfficePartSurface(
                         Offset(gutter.width + freezeShiftX(scale), size.height), strokeWidth = 2f)
                 }
             }
+            // Overlays clipped to the content area: a cell scrolled
+            // partly under the row/column gutter must not paint its
+            // stroke/selection/caret ghost inside the gutter.
             if (EditBus.editing) {
                 // Caret (v0.7.3): blue, minimum 2.5px wide in screen pixels.
                 // v0.7.2 drew the white theme accent at docToLayout width
@@ -1615,9 +1650,16 @@ private fun OfficePartSurface(
                     val layout = rect?.let { document.docToLayout(it) } ?: return
                     val tl = pinnedTopLeft(layout)
                     val sz = Size(layout.width * scale, layout.height * scale)
-                    if (fill != null) drawRect(fill, topLeft = tl, size = sz)
-                    if (stroke != null) drawRect(stroke, topLeft = tl, size = sz,
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
+                    // Clip per-axis: frozen rects may paint inside the
+                    // strip (gutter clip), scrolled rects stop at the
+                    // freeze shift so they never ghost over gutter/strip.
+                    val clipL = gutter.width + if (freezeW > 0 && layout.left < freezeW) 0f else freezeShiftX(scale)
+                    val clipT = gutter.height + if (freezeH > 0 && layout.top < freezeH) 0f else freezeShiftY(scale)
+                    clipRect(clipL, clipT) {
+                        if (fill != null) drawRect(fill, topLeft = tl, size = sz)
+                        if (stroke != null) drawRect(stroke, topLeft = tl, size = sz,
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
+                    }
                 }
                 EditBus.selectionRects.forEach { overlay(it, CaretBlue.copy(alpha = 0.30f), null) }
                 overlay(EditBus.cellRect, null, CaretBlue)
@@ -1625,14 +1667,18 @@ private fun OfficePartSurface(
                     val layout = EditBus.cursorRect?.let { document.docToLayout(it) }
                     if (layout != null) {
                         val tl = pinnedTopLeft(layout)
-                        drawRect(
-                            CaretBlue,
-                            topLeft = tl,
-                            size = Size(
-                                maxOf(layout.width * scale, 2.5f),
-                                maxOf(layout.height * scale, 12f),
-                            ),
-                        )
+                        val clipL = gutter.width + if (freezeW > 0 && layout.left < freezeW) 0f else freezeShiftX(scale)
+                        val clipT = gutter.height + if (freezeH > 0 && layout.top < freezeH) 0f else freezeShiftY(scale)
+                        clipRect(clipL, clipT) {
+                            drawRect(
+                                CaretBlue,
+                                topLeft = tl,
+                                size = Size(
+                                    maxOf(layout.width * scale, 2.5f),
+                                    maxOf(layout.height * scale, 12f),
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -1663,8 +1709,10 @@ private fun OfficePartSurface(
             val layout = EditBus.cellRect?.let { document.docToLayout(it) }
             if (layout != null) {
               val vpPx = IntSize(constraints.maxWidth, constraints.maxHeight)
-              Box(Modifier.fillMaxSize().padding(start = with(density){gutter.width.toDp()}, top = with(density){gutter.height.toDp()}).clipToBounds()) {
-                Box(Modifier.offset(x = with(density){(-gutter.width).toDp()}, y = with(density){(-gutter.height).toDp()})) {
+              val padX = gutter.width + if (freezeW > 0 && layout.left < freezeW) 0 else freezeShiftX(scale).roundToInt()
+              val padY = gutter.height + if (freezeH > 0 && layout.top < freezeH) 0 else freezeShiftY(scale).roundToInt()
+              Box(Modifier.fillMaxSize().padding(start = with(density){padX.toDp()}, top = with(density){padY.toDp()}).clipToBounds()) {
+                Box(Modifier.offset(x = with(density){(-padX).toDp()}, y = with(density){(-padY).toDp()})) {
                 CellOverlayEditor(
                     layout = layout,
                     scale = scale,
@@ -1720,8 +1768,10 @@ private fun CellOverlayEditor(
     // (cellEditFocusOverlay=false) keeps focus there; tapping either
     // surface mid-edit moves focus naturally, this effect does not
     // re-fire and never steals it back.
-    LaunchedEffect(EditBus.cellEditTick, pending) {
-        if (EditBus.cellEditActive && !pending && EditBus.cellEditFocusOverlay) {
+    val editorVisible = (layout.right - origin.x) * scale + contentOffset.x > gutter.width &&
+        (layout.bottom - origin.y) * scale + contentOffset.y > gutter.height
+    LaunchedEffect(EditBus.cellEditTick, pending, editorVisible) {
+        if (editorVisible && EditBus.cellEditActive && !pending && EditBus.cellEditFocusOverlay) {
             repeat(8) {
                 try { focusRequester.requestFocus(); return@LaunchedEffect }
                 catch (_: Throwable) { delay(80) }
@@ -1755,6 +1805,15 @@ private fun CellOverlayEditor(
             .coerceAtLeast(with(density) { 48.dp.toPx() })
         maxOf(cellWidthPx, textWidthPx + paddingPx).coerceAtMost(capPx)
     }
+
+    // Fully scrolled under gutter/freeze strip or offscreen: do not
+    // compose an invisible-but-focused editor over the gutter.
+    val shiftX = minOf(freezeW * scale, viewportPx.width / 2f)
+    val shiftY = minOf(freezeH * scale, viewportPx.height / 2f)
+    val clipL = gutter.width + if (freezeW > 0 && layout.left < freezeW) 0f else shiftX
+    val clipT = gutter.height + if (freezeH > 0 && layout.top < freezeH) 0f else shiftY
+    if (topLeft.x + widthPx <= clipL || topLeft.y + heightPx <= clipT ||
+        topLeft.x >= viewportPx.width || topLeft.y >= viewportPx.height) return
 
     fun commit() {
         if (EditBus.cellEditPendingSync) return
@@ -1822,7 +1881,7 @@ private suspend fun PointerInputScope.detectOfficeNavigation(
 ) = coroutineScope {
     var fling: Job? = null
     val touchSlop = viewConfiguration.touchSlop
-    val slideThreshold = 52.dp.toPx()
+    val slideThreshold = 32.dp.toPx()
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         fling?.cancel()
@@ -1833,6 +1892,7 @@ private suspend fun PointerInputScope.detectOfficeNavigation(
         var dragging = false
         var usedMultipleFingers = false
         var useSlideSwipe = slideAtFit()
+        var slideNavigated = false
         var releasedAt: Long
         var lastMove = down.uptimeMillis
         var focus = down.position
@@ -1863,6 +1923,14 @@ private suspend fun PointerInputScope.detectOfficeNavigation(
             } else if (!useSlideSwipe && (pan != Offset.Zero || zoom != 1f)) {
                 onTransform(focus, pan, zoom)
             }
+            // Slide swipe fires the moment the horizontal threshold is
+            // crossed, not only on release: automated/held swipes and
+            // consumed up-events previously ate the navigation.
+            if (dragging && useSlideSwipe && !slideNavigated &&
+                abs(totalPan.x) >= slideThreshold && abs(totalPan.x) > abs(totalPan.y)) {
+                slideNavigated = true
+                onNavigate(if (totalPan.x < 0) 1 else -1)
+            }
             if (dragging) event.changes.forEach {
                 if (it.position != it.previousPosition) it.consume()
             }
@@ -1871,7 +1939,7 @@ private suspend fun PointerInputScope.detectOfficeNavigation(
 
         if (dragging) {
             if (useSlideSwipe) {
-                if (abs(totalPan.x) >= slideThreshold && abs(totalPan.x) > abs(totalPan.y) * 1.2f) {
+                if (!slideNavigated && abs(totalPan.x) >= slideThreshold && abs(totalPan.x) > abs(totalPan.y)) {
                     onNavigate(if (totalPan.x < 0) 1 else -1)
                 }
             } else if (!usedMultipleFingers && releasedAt - lastMove <= 70L) {

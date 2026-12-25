@@ -19,6 +19,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.*
@@ -31,6 +33,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -508,7 +511,7 @@ class OfficeActivity : ComponentActivity() {
                     if ((msg.isNotBlank() || EditBus.status.isNotBlank()) && (chromeVisible || EditBus.editing))
                         Txt(msg.ifBlank { EditBus.status }, 12, T.text2)
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (EditBus.composingText.isNotBlank()) Box(Modifier.align(androidx.compose.ui.Alignment.TopStart).padding(8.dp).background(T.s1).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    if (EditBus.composingText.isNotBlank()) Box(Modifier.align(androidx.compose.ui.Alignment.TopStart).zIndex(2f).padding(8.dp).background(T.s1).padding(horizontal = 8.dp, vertical = 4.dp)) {
                         Txt(EditBus.composingText + "▏", 16, Paper, bold = true)
                     }
                     androidx.compose.runtime.key(reloadTick) {
@@ -590,7 +593,22 @@ class OfficeActivity : ComponentActivity() {
                     Box(Modifier.width(36.dp).height(4.dp)
                         .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
                 }
-                if (present) Box(Modifier.fillMaxSize()) {
+                if (present) Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                    // Present swipe: tap halves alone made horizontal
+                    // swipe dead in present mode (clickables ate drags).
+                    var totalX = 0f; var fired = false
+                    detectHorizontalDragGestures(
+                        onDragStart = { totalX = 0f; fired = false },
+                        onHorizontalDrag = { change, dragAmount ->
+                            totalX += dragAmount
+                            if (!fired && kotlin.math.abs(totalX) >= 32.dp.toPx()) {
+                                fired = true
+                                EditBus.presentAdvance(if (totalX < 0) 1 else -1)
+                            }
+                            change.consume()
+                        },
+                    )
+                }) {
                     Row(Modifier.fillMaxSize()) {
                         Box(Modifier.weight(1f).fillMaxHeight()
                             .clickable { EditBus.presentAdvance(-1) }
