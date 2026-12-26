@@ -92,7 +92,7 @@ fun main(args: Array<String>) {
     val slide1 = partText(pptx, "ppt/slides/slide1.xml")
     check(slide1.contains("GryShelf shape") && slide1.contains("roundRect"),
         "shape inserted slide1")
-    check(slide1.contains("GryShelf Line"), "line inserted slide1")
+    check(slide1.contains("GryShelfOp-"), "line inserted slide1")
     check(!partText(pptx, "ppt/slides/slide2.xml").contains("<p:transition"),
         "transition removed slide2")
     check(partText(pptx, "ppt/slides/slide3.xml").contains("<p:push"),
@@ -132,6 +132,66 @@ fun main(args: Array<String>) {
     check(partText(pptx, "ppt/slides/slide1.xml").contains("presetID=\"10\""),
         "fade preset 10 replaces fly")
 
+
+
+    // v0.10.3 idempotency: queued ops re-apply after EVERY save, so
+    // applying the same op twice must equal applying it once.
+    val x2 = File(outDir, "stress-idem.xlsx")
+    File(stressDir, "stress.xlsx").copyTo(x2, overwrite = true)
+    val cf = PackageOp.ConditionalFormat("Grades", "C2:C10000",
+        "greaterThan", "500", "", "FFC7CE")
+    val ops = listOf<PackageOp>(cf,
+        PackageOp.NamedRangeCreate("Heavy_Data", "Grades", "A1:H10000"),
+        PackageOp.DataValidation("Grades", "B2:B100", "list", "Yes,No"),
+        PackageOp.SheetProtection("Grades", true))
+    applyPackageOps(x2, ops); applyPackageOps(x2, ops); applyPackageOps(x2, ops)
+    validateXml(x2)
+    val sh2 = partText(x2, "xl/worksheets/sheet1.xml")
+    // stress.xlsx ships with its own CF rules; ours adds exactly one
+    // opening+closing tag pair however many times it re-applies.
+    val baseCf = Regex("conditionalFormatting").findAll(
+        partText(File(stressDir, "stress.xlsx"),
+            "xl/worksheets/sheet1.xml")).count()
+    check(Regex("conditionalFormatting").findAll(sh2).count() == baseCf + 2,
+        "CF not duplicated on re-apply base=$baseCf")
+    check(Regex("<dataValidation ").findAll(sh2).count() == 1,
+        "validation single on re-apply")
+    check(Regex("<sheetProtection").findAll(sh2).count() == 1,
+        "protection single on re-apply")
+    check(Regex("Heavy_Data").findAll(partText(x2, "xl/workbook.xml")).count() == 1,
+        "named range single on re-apply")
+
+    val p2 = File(outDir, "stress-idem.pptx")
+    File(stressDir, "stress.pptx").copyTo(p2, overwrite = true)
+    val pops = listOf<PackageOp>(
+        PackageOp.SlideShape(0, "rect", "Hello", "E4632A"),
+        PackageOp.SlideShape(0, "line", "", "1A1A1A"),
+        PackageOp.SlideAnimation(0, "fly"),
+        PackageOp.SlideTransition(0, "fade"),
+        PackageOp.SlideBackground(0, "F7F3E8"))
+    applyPackageOps(p2, pops); applyPackageOps(p2, pops)
+    validateXml(p2)
+    val sl2 = partText(p2, "ppt/slides/slide1.xml")
+    check(Regex("GryShelfOp-").findAll(sl2).count() == 2,
+        "shapes not duplicated on re-apply")
+    check(Regex("<p:timing").findAll(sl2).count() == 1, "timing single")
+    check(Regex("<p:transition").findAll(sl2).count() == 1, "transition single")
+    check(Regex("<p:bg>").findAll(sl2).count() == 1, "background single")
+
+    val d2 = File(outDir, "stress-idem.docx")
+    File(stressDir, "stress.docx").copyTo(d2, overwrite = true)
+    val dops = listOf<PackageOp>(PackageOp.WordReview(true),
+        PackageOp.WordColumns(2))
+    applyPackageOps(d2, dops); applyPackageOps(d2, dops)
+    validateXml(d2)
+    check(Regex("trackRevisions").findAll(
+        partText(d2, "word/settings.xml")).count() == 1, "track single")
+    check(Regex("<w:cols ").findAll(
+        partText(d2, "word/document.xml")).count() == 1, "cols single")
+    check(packageOpKey(PackageOp.WordReview(true)) ==
+        packageOpKey(PackageOp.WordReview(false)), "track key replaces")
+    check(packageOpKey(PackageOp.SlideAnimation(0, "fly")) ==
+        packageOpKey(PackageOp.SlideAnimation(0, "fade")), "anim key replaces")
 
     println("ALL PACKAGE OPS TESTS PASS")
 }

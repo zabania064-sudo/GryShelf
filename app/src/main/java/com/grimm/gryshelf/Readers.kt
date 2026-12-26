@@ -640,7 +640,14 @@ fun OfficeLauncher(db: Db, doc: Doc, file: File, jumpTo: Int? = null,
         val crashed = File(ctx.filesDir, "office-crash.marker").exists() ||
             result.resultCode != android.app.Activity.RESULT_OK
         if (crashed) {
-            BgLog.log(ctx, "office", "returned after crash ext=${doc.type}")
+            // Last sync save breadcrumb pins the native-death stage
+            // (saveAs start/done, replace, ops, writeback).
+            val lastSave = try {
+                File(ctx.filesDir, "bg.log").readLines()
+                    .lastOrNull { it.contains("[save]") } ?: "none"
+            } catch (_: Throwable) { "unreadable" }
+            BgLog.log(ctx, "office",
+                "returned after crash ext=${doc.type} lastSave=$lastSave")
             Toast.makeText(ctx, "The editor closed unexpectedly. Your file is unchanged unless you saved.",
                 Toast.LENGTH_LONG).show()
             try { File(ctx.filesDir, "office-crash.marker").delete() } catch (_: Throwable) {}

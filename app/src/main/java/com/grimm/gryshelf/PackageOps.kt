@@ -11,8 +11,11 @@ import java.util.zip.ZipOutputStream
 // transition / shape insert). Instead of fake buttons dispatching
 // guessed arguments, these are deterministic OOXML package edits:
 // the editor saves first, the op is applied to the saved package,
-// then the editor reloads so the engine sees exactly what is on
-// disk. Pure JVM logic, tested against the heavy stress fixtures.
+// disk. v0.10.3: NO editor reload (destroy/open native-crashed on
+// device, Sauce 0.10.1/0.10.2). Ops are queued for the session and
+// re-applied after every save, so every op MUST be idempotent:
+// applying it twice yields the same package as once. Pure JVM
+// logic, tested against the heavy stress fixtures.
 
 sealed class PackageOp {
     abstract val label: String
@@ -243,6 +246,32 @@ private fun applyConditional(parts: MutableMap<String, ByteArray>,
         ?: throw IllegalArgumentException("second value must be a number") else null
     val fill = op.fillRgb.trim().uppercase().removePrefix("#")
     require(Regex("""^[0-9A-F]{6}$""").matches(fill)) { "fill must be RRGGBB" }
+    // Idempotent (v0.10.3 re-apply-on-save): identical rule already
+    // present -> no new dxf, no duplicate rule.
+    val sheet0 = partText(parts, sheetPartByName(parts, op.sheetName))
+    val formulas0 = "<formula>$v1</formula>" +
+        if (v2 != null) "<formula>$v2</formula>" else ""
+    val existingRule = Regex(
+        """<conditionalFormatting sqref="${Regex.escape(range)}">""" +
+        """<cfRule type="cellIs" dxfId="([0-9]+)" priority="[0-9]+" """ +
+        """operator="${op.operator}">""" + Regex.escape(formulas0) +
+        "</cfRule></conditionalFormatting>").find(sheet0)
+    if (existingRule != null) {
+        // Same rule, maybe new fill: update its dxf in place.
+        val dxfId0 = existingRule.groupValues[1].toInt()
+        var styles0 = parts["xl/styles.xml"]?.toString(Charsets.UTF_8) ?: return
+        val dxfs = Regex("""<dxf>.*?</dxf>""", RegexOption.DOT_MATCHES_ALL)
+            .findAll(styles0).toList()
+        val target = dxfs.getOrNull(dxfId0) ?: return
+        val updated = target.value.replace(
+            Regex("""<bgColor rgb="[0-9A-Fa-f]{8}"/>"""),
+            """<bgColor rgb="FF$fill"/>""")
+        if (updated != target.value) {
+            styles0 = styles0.replaceRange(target.range, updated)
+            putText(parts, "xl/styles.xml", styles0)
+        }
+        return
+    }
 
     // dxf style in xl/styles.xml (create styles part entries if absent).
     var styles = parts["xl/styles.xml"]?.toString(Charsets.UTF_8)
@@ -380,6 +409,13 @@ private fun applySlideShape(parts: MutableMap<String, ByteArray>,
     if (slide.contains("<p:spTree/>"))
         slide = slide.replace("<p:spTree/>", "<p:spTree></p:spTree>")
     check(slide.contains("</p:spTree>")) { "slide has no shape tree" }
+    // Idempotent (v0.10.3): deterministic tag; re-apply replaces the
+    // previously inserted shape instead of stacking a duplicate.
+    val tag = "GryShelfOp-" + (op.slideIndex.toString() + "|" + op.kind +
+        "|" + op.text.trim() + "|" + fill).hashCode().toUInt().toString(16)
+    slide = slide.replace(Regex(
+        """<p:(sp|cxnSp)>(?:(?!</p:\1>).)*?name="$tag"(?:(?!</p:\1>).)*?</p:\1>""",
+        RegexOption.DOT_MATCHES_ALL), "")
     val nextId = (Regex("""<p:cNvPr\b[^>]*\bid="([0-9]+)"""").findAll(slide)
         .mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull() ?: 1) + 1
     val text = xmlEscape(op.text.trim().take(500))
@@ -391,18 +427,18 @@ private fun applySlideShape(parts: MutableMap<String, ByteArray>,
     val xfrm = """<a:xfrm><a:off x="2743200" y="2286000"/>""" +
         """<a:ext cx="3657600" cy="1828800"/></a:xfrm>"""
     val shape = if (op.kind == "line") {
-        """<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="$nextId" name="GryShelf Line $nextId"/>""" +
+        """<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="$nextId" name="$tag"/>""" +
         """<p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>$xfrm""" +
         """<a:prstGeom prst="line"><a:avLst/></a:prstGeom>""" +
         """<a:ln w="38100"><a:solidFill><a:srgbClr val="$fill"/></a:solidFill></a:ln>""" +
         """</p:spPr></p:cxnSp>"""
     } else if (op.kind == "textbox") {
-        """<p:sp><p:nvSpPr><p:cNvPr id="$nextId" name="GryShelf Text $nextId"/>""" +
+        """<p:sp><p:nvSpPr><p:cNvPr id="$nextId" name="$tag"/>""" +
         """<p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr>$xfrm""" +
         """<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>""" +
         textBody + "</p:sp>"
     } else {
-        """<p:sp><p:nvSpPr><p:cNvPr id="$nextId" name="GryShelf Shape $nextId"/>""" +
+        """<p:sp><p:nvSpPr><p:cNvPr id="$nextId" name="$tag"/>""" +
         """<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>$xfrm""" +
         """<a:prstGeom prst="${op.kind}"><a:avLst/></a:prstGeom>""" +
         """<a:solidFill><a:srgbClr val="$fill"/></a:solidFill>""" +
@@ -614,4 +650,28 @@ fun applyPackageOp(file: File, op: PackageOp) {
         is PackageOp.WordColumns -> applyWordColumns(parts, op)
     }
     writeZipAtomic(file, parts)
+}
+
+/** Session-queue identity: a newer op with the same key replaces the
+ *  older queued one (Track on then off, animation kind change). */
+fun packageOpKey(op: PackageOp): String = when (op) {
+    is PackageOp.NamedRangeCreate -> "named:" + op.name.lowercase()
+    is PackageOp.ConditionalFormat -> "cf:" + op.sheetName + ":" + op.range +
+        ":" + op.operator + ":" + op.value + ":" + op.value2 + ":" + op.fillRgb
+    is PackageOp.SlideTransition -> "transition:" + op.slideIndex
+    is PackageOp.SlideShape -> "shape:" + op.slideIndex + ":" + op.kind +
+        ":" + op.text + ":" + op.fillRgb
+    is PackageOp.SlideBackground -> "bg:" + op.slideIndex
+    is PackageOp.DataValidation -> "dv:" + op.sheetName + ":" + op.range
+    is PackageOp.SheetProtection -> "protect:" + op.sheetName
+    is PackageOp.SlideAnimation -> "anim:" + op.slideIndex
+    is PackageOp.ThemeAccent -> "theme"
+    is PackageOp.WordReview -> "track"
+    is PackageOp.WordColumns -> "columns"
+}
+
+/** Apply every queued op in order; first failure stops and throws,
+ *  file keeps the ops applied before it (each op is atomic). */
+fun applyPackageOps(file: File, ops: List<PackageOp>) {
+    for (op in ops) applyPackageOp(file, op)
 }

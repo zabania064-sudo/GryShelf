@@ -1267,6 +1267,13 @@ private fun OfficePartSurface(
         LaunchedEffect(document, part, viewport, EditBus.invalidateTick, freeze, freezeExtent) {
             val tickAtStart = EditBus.invalidateTick
             suspend fun paint(requested: OfficeTile): OfficeFrame {
+                // Never paintTile while saveAs runs on the same native
+                // doc (Sauce save crash): wait out the save, last
+                // frame stays on screen meanwhile.
+                var waitedMs = 0
+                while ((EditBus.saving || EditBus.packageBusy) && waitedMs < 60_000) {
+                    kotlinx.coroutines.delay(120); waitedMs += 120
+                }
                 BgLog.log("paint", "request tick=$tickAtStart part=$part origin=${requested.origin} twips=${requested.twips} px=${requested.pixels}")
                 val frame = withContext(OfficeRenderer.dispatcher) {
                     val bitmap = document.render(part, requested).asImageBitmap()

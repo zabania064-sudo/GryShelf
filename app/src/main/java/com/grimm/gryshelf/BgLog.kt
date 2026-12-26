@@ -29,6 +29,9 @@ object BgLog {
     // entry; before init, log(tag,msg) is a no-op rather than a crash.
     fun init(ctx: Context) { appCtx = ctx.applicationContext }
     fun log(tag: String, msg: String) { appCtx?.let { log(it, tag, msg) } }
+    // Synchronous breadcrumb for native-crash-prone stages (saveAs):
+    // async writer would lose the last stage on process death.
+    fun logSync(tag: String, msg: String) { appCtx?.let { logSync(it, tag, msg) } }
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("gryshelf", Context.MODE_PRIVATE)
     fun enabled(ctx: Context): Boolean =

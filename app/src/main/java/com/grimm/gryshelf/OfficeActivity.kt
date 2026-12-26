@@ -112,6 +112,12 @@ class OfficeActivity : ComponentActivity() {
                 }
                 var pendingExport by remember { mutableStateOf<Pair<File, String>?>(null) }
                 var reloadTick by remember { mutableIntStateOf(0) }
+                // v0.10.3 deferred package ops: queued for the session,
+                // re-applied to the file after every save. No editor
+                // reload: destroy/open native-crashed on device
+                // (Sauce 0.10.1/0.10.2 Track/Fly/Save). Engine view
+                // may not show the op until reopen; disk always has it.
+                val queuedOps = remember { mutableStateListOf<PackageOp>() }
                 var restorePart by remember { mutableIntStateOf(-1) }
                 // Export destination via SAF: for content:// originals
                 // the working file lives in cache, so writing beside it
@@ -192,144 +198,157 @@ class OfficeActivity : ComponentActivity() {
                 }
                 fun doSave(thenClose: Boolean, packageOp: PackageOp? = null) {
                     docInput?.flushComposing("save")
-                    if (EditBus.saving || EditBus.packageBusy) { msg = "Save already in progress..."; return }
+                    if (EditBus.saving || EditBus.packageBusy) {
+                        if (packageOp != null) {
+                            val key = packageOpKey(packageOp)
+                            queuedOps.removeAll { packageOpKey(it) == key }
+                            queuedOps.add(packageOp)
+                            EditBus.unsavedOps = true; EditBus.refreshDirty()
+                            msg = packageOp.label + " queued. Tap Save when this save finishes."
+                        } else msg = "Save already in progress..."
+                        return
+                    }
                     if (!EditBus.docReady) { msg = "Document still opening..."; return }
                     // Commit pending cell draft BEFORE setting packageBusy:
                     // commitCell refuses while busy, so the old order
                     // silently dropped the draft on every package op.
                     EditBus.commitCellEdit()
                     if (packageOp != null) {
+                        // Queue (newer same-key op replaces older), then
+                        // save. The op lands on disk after saveAs; the
+                        // editor is NOT reloaded (v0.10.3).
+                        val key = packageOpKey(packageOp)
+                        queuedOps.removeAll { packageOpKey(it) == key }
+                        queuedOps.add(packageOp)
+                        EditBus.unsavedOps = true; EditBus.refreshDirty()
                         EditBus.packageBusy = true
-                        EditBus.saving = true
-                        restorePart = EditBus.partIndex
                         msg = "Applying " + packageOp.label + "..."
                     }
+                    EditBus.saving = true
+                    val opsSnapshot = queuedOps.toList()
                     // Capture depth BEFORE saveAs: edits during save
                     // queue after it in LOK order and must stay dirty.
                     val depthAtSave = EditBus.currentDepth()
                     val temp = File(cacheDir, "edit-save-" + System.nanoTime() + ".$ext")
+                    BgLog.logSync(this@OfficeActivity, "save",
+                        "doSave ext=$ext ops=" + opsSnapshot.size +
+                        " op=" + (packageOp?.label ?: "plain"))
                     EditBus.saveTo(temp, ext) { ok, err ->
-                        if (!ok) { EditBus.packageBusy = false; EditBus.saving = false; msg = err; BgLog.log(this@OfficeActivity, "edit", "save failed"); return@saveTo }
-                        try {
-                            // keep one .bak of the pre-edit original, atomic replace
-                            val bak = File(file.parentFile, file.name + ".bak")
-                            if (!bak.exists()) file.copyTo(bak)
-                            val staging = File(file.parentFile, ".gryshelf-save-" + file.name)
-                            temp.copyTo(staging, overwrite = true)
-                            check(staging.length() == temp.length() && staging.length() > 0) { "staging size mismatch" }
-                            check(staging.renameTo(file)) { "atomic rename failed" }
-                            // Write back to the original NOW (v0.9.2):
-                            // intent/SAF files live in cache here, and
-                            // copy-back-on-close meant Save showed
-                            // "Saved" while the original file the user
-                            // opened stayed unchanged until exit.
-                            val srcUri = docUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
-                            if (srcUri == null || srcUri.scheme == "file") {
-                                if (packageOp != null) {
-                                    Thread {
-                                        val opError = try {
-                                            file.copyTo(File(file.parentFile,
-                                                file.name + ".pre-op.bak"), overwrite = true)
-                                            applyPackageOp(file, packageOp); null
-                                        } catch (t: Throwable) {
-                                            ErrLog.add("package-op", t); t.message
-                                        }
-                                        runOnUiThread {
-                                            EditBus.markSavedDepth(depthAtSave)
-                                            EditBus.saving = false
-                                            if (opError == null) {
-                                                EditBus.detachDocument()
-                                                reloadTick++
-                                                msg = packageOp.label + " applied, reloading"
-                                            } else {
-                                                EditBus.packageBusy = false
-                                                msg = "Saved, but " + packageOp.label +
-                                                    " failed: " + opError
-                                            }
-                                        }
-                                    }.start()
-                                } else {
-                                EditBus.saving = false
-                                EditBus.markSavedDepth(depthAtSave)
-                                msg = "Saved"
-                                BgLog.log(this@OfficeActivity, "edit", "save ok local")
-                                if (thenClose && !EditBus.dirty && !EditBus.cellEditActive) closeOffice()
-                                else if (thenClose) msg = "Saved. New edits since save are unsaved."
-                                }
-                            } else {
-                                msg = "Saving to original file..."
-                                EditBus.saving = true
-                                Thread {
-                                    var opError: String? = null
-                                    if (packageOp != null) {
-                                        try {
-                                            file.copyTo(File(file.parentFile,
-                                                file.name + ".pre-op.bak"), overwrite = true)
-                                            applyPackageOp(file, packageOp)
-                                        }
-                                        catch (t: Throwable) {
-                                            ErrLog.add("package-op", t)
-                                            opError = t.message
-                                        }
+                        if (!ok) {
+                            EditBus.packageBusy = false; EditBus.saving = false
+                            msg = err + if (packageOp != null)
+                                " (" + packageOp.label + " stays queued, Save retries it)" else ""
+                            BgLog.logSync(this@OfficeActivity, "save", "saveTo failed")
+                            return@saveTo
+                        }
+                        // Replace + queued ops + write-back on a thread:
+                        // package rewrite of a stress file must not
+                        // block the UI, and breadcrumbs pin any stage
+                        // if the process dies natively.
+                        Thread {
+                            var stage = "replace"
+                            var opError: String? = null
+                            var writebackOk = true
+                            val srcUri = docUri.takeIf { it.isNotBlank() }
+                                ?.let { Uri.parse(it) }
+                            val failure = try {
+                                val bak = File(file.parentFile, file.name + ".bak")
+                                if (!bak.exists()) file.copyTo(bak)
+                                val staging = File(file.parentFile,
+                                    ".gryshelf-save-" + file.name)
+                                temp.copyTo(staging, overwrite = true)
+                                check(staging.length() == temp.length() &&
+                                    staging.length() > 0) { "staging size mismatch" }
+                                check(staging.renameTo(file)) { "atomic rename failed" }
+                                BgLog.logSync(this@OfficeActivity, "save",
+                                    "replace done bytes=" + file.length())
+                                if (opsSnapshot.isNotEmpty()) {
+                                    stage = "package-ops"
+                                    try {
+                                        file.copyTo(File(file.parentFile,
+                                            file.name + ".pre-op.bak"),
+                                            overwrite = true)
+                                        applyPackageOps(file, opsSnapshot)
+                                        BgLog.logSync(this@OfficeActivity, "save",
+                                            "package ops applied n=" + opsSnapshot.size)
+                                    } catch (t: Throwable) {
+                                        ErrLog.add("package-op", t)
+                                        opError = t.message
+                                        BgLog.logSync(this@OfficeActivity, "save",
+                                            "package ops failed: " + t.message)
                                     }
-                                    val ok = try {
-                                        contentResolver.openOutputStream(srcUri, "wt")?.use { out ->
-                                            file.inputStream().use { it.copyTo(out) }
-                                        } ?: throw IllegalStateException("no output stream")
+                                }
+                                if (srcUri != null && srcUri.scheme != "file") {
+                                    stage = "writeback"
+                                    writebackOk = try {
+                                        contentResolver.openOutputStream(srcUri, "wt")
+                                            ?.use { out ->
+                                                file.inputStream().use { it.copyTo(out) }
+                                            } ?: throw IllegalStateException("no output stream")
                                         true
                                     } catch (t: Throwable) {
                                         ErrLog.add("office-writeback", t); false
                                     }
-                                    BgLog.log(this@OfficeActivity, "edit", "writeback ok=$ok")
-                                    runOnUiThread {
-                                        EditBus.saving = false
-                                        if (packageOp != null && opError == null) {
-                                            // Reload regardless of write-back:
-                                            // the local copy carries the op, so
-                                            // the engine must not overwrite it
-                                            // on the next save.
-                                            if (ok) {
-                                                EditBus.markSavedDepth(depthAtSave)
-                                                try { File(filesDir, "office-writeback.ok")
-                                                    .writeText(docUri + "\n" + file.lastModified() + "\n" + file.length()) }
-                                                catch (_: Throwable) {}
-                                                msg = packageOp.label + " applied, reloading"
-                                            } else {
-                                                EditBus.markDirty()
-                                                msg = packageOp.label +
-                                                    " applied in GryShelf copy; original is read-only. Save again to retry."
-                                            }
-                                            EditBus.detachDocument()
-                                            reloadTick++
-                                        } else if (ok) {
-                                            EditBus.packageBusy = false
-                                            EditBus.markSavedDepth(depthAtSave)
-                                            try { File(filesDir, "office-writeback.ok")
-                                                .writeText(docUri + "\n" + file.lastModified() + "\n" + file.length()) }
-                                            catch (_: Throwable) {}
-                                            msg = if (opError != null)
-                                                "Saved to original, but " + packageOp?.label +
-                                                    " failed: " + opError
-                                                else "Saved to original file"
-                                            if (thenClose && !EditBus.dirty && !EditBus.cellEditActive) closeOffice()
-                                            else if (thenClose) msg = "Saved to original. New edits since save are unsaved." 
-                                        } else {
-                                            // Original may be read-only
-                                            // (VIEW grant without write).
-                                            // Keep dirty so close prompts;
-                                            // never claim the original saved.
-                                            EditBus.packageBusy = false
-                                            msg = "Saved in GryShelf copy only. Original file is read-only or unavailable."
+                                    BgLog.logSync(this@OfficeActivity, "save",
+                                        "writeback ok=$writebackOk")
+                                    if (writebackOk) try {
+                                        File(filesDir, "office-writeback.ok")
+                                            .writeText(docUri + "\n" +
+                                                file.lastModified() + "\n" + file.length())
+                                    } catch (_: Throwable) {}
+                                }
+                                null
+                            } catch (t: Throwable) {
+                                ErrLog.add("office-save", t); t
+                            }
+                            runOnUiThread {
+                                EditBus.saving = false
+                                EditBus.packageBusy = false
+                                when {
+                                    failure != null -> {
+                                        msg = "Save failed at $stage: ${failure.message}"
+                                        BgLog.logSync(this@OfficeActivity, "save",
+                                            "failed stage=$stage")
+                                    }
+                                    opError != null || !writebackOk -> {
+                                        // Partial ops may already be in the
+                                        // copy; original may be stale. Keep
+                                        // dirty so close prompts, queue kept.
+                                        EditBus.unsavedOps = true
+                                        EditBus.markSavedDepth(depthAtSave)
+                                        msg = when {
+                                            opError != null && !writebackOk ->
+                                                "Queued change failed ($opError) and original is read-only. Save retries both."
+                                            opError != null ->
+                                                "Saved, but queued change failed: " + opError +
+                                                ". It stays queued; Save retries."
+                                            else -> "Saved in GryShelf copy only. " +
+                                                "Original file is read-only or unavailable."
                                         }
                                     }
-                                }.start()
+                                    else -> {
+                                        EditBus.unsavedOps = false
+                                        EditBus.markSavedDepth(depthAtSave)
+                                        msg = when {
+                                            packageOp is PackageOp.WordReview &&
+                                                packageOp.trackChanges ->
+                                                "Track changes saved ON for reopen. " +
+                                                "Edits this session are NOT tracked."
+                                            packageOp != null -> packageOp.label +
+                                                " saved. Reopen the file to see it applied."
+                                            srcUri != null && srcUri.scheme != "file" ->
+                                                "Saved to original file"
+                                            else -> "Saved"
+                                        }
+                                        BgLog.logSync(this@OfficeActivity, "save", "save ok")
+                                        if (thenClose && !EditBus.dirty &&
+                                            !EditBus.cellEditActive) closeOffice()
+                                        else if (thenClose)
+                                            msg = "Saved. New edits since save are unsaved."
+                                    }
+                                }
                             }
-                        } catch (t: Throwable) {
-                            EditBus.saving = false; EditBus.packageBusy = false
-                            ErrLog.add("office-save", t)
-                            msg = "Save failed: ${t.message}"
-                            BgLog.log(this@OfficeActivity, "edit", "save replace failed")
-                        }
+                        }.start()
                     }
                 }
                 fun doExport(formatExt: String) {
@@ -343,6 +362,16 @@ class OfficeActivity : ComponentActivity() {
                     EditBus.saveTo(temp, formatExt) { ok, err ->
                         EditBus.saving = false
                         if (!ok) { msg = err.ifBlank { "Export failed" }; return@saveTo }
+                        // Same-format export carries queued package ops
+                        // too, or the export silently lacks them.
+                        if (formatExt != ext && queuedOps.isNotEmpty())
+                            msg = "Export note: queued package changes are not in this export until reopen."
+                        if (formatExt == ext && queuedOps.isNotEmpty()) try {
+                            applyPackageOps(temp, queuedOps.toList())
+                        } catch (t: Throwable) {
+                            ErrLog.add("export-ops", t)
+                            msg = "Exported without queued changes: ${t.message}"
+                        }
                         val base = file.nameWithoutExtension
                         val srcUri = docUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
                         if (srcUri != null && srcUri.scheme != "file") {
@@ -421,6 +450,14 @@ class OfficeActivity : ComponentActivity() {
                 }
                 LaunchedEffect(EditBus.docReady) {
                     if (EditBus.docReady) EditBus.packageBusy = false
+                }
+                LaunchedEffect(EditBus.structuralTick) {
+                    if (EditBus.structuralTick > 0 && queuedOps.isNotEmpty()) {
+                        queuedOps.clear()
+                        EditBus.unsavedOps = false; EditBus.refreshDirty()
+                        msg = "Queued package changes cleared: structure changed, re-apply them."
+                        BgLog.logSync(this@OfficeActivity, "save", "queued ops cleared structural")
+                    }
                 }
                 LaunchedEffect(Unit) {
                     if (intent.getBooleanExtra("edit", false) && editable) {

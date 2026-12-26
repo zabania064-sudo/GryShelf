@@ -26,13 +26,18 @@ object EditBus {
     private var editDepth = 0
     private var savedDepth = 0
     private var redoDepth = 0
-    fun markDirty() { editDepth++; redoDepth = 0; dirty = editDepth != savedDepth }
-    fun markSaved() { savedDepth = editDepth; dirty = false }
+    fun markDirty() { editDepth++; redoDepth = 0; refreshDirty() }
+    fun markSaved() { savedDepth = editDepth; refreshDirty() }
     fun currentDepth(): Int = editDepth
     // Only the depth captured at save start is saved; edits made during
     // an async write-back stay dirty instead of being silently cleared.
-    fun markSavedDepth(depth: Int) { savedDepth = depth; dirty = editDepth != savedDepth }
+    fun markSavedDepth(depth: Int) { savedDepth = depth; refreshDirty() }
     fun markClean() { editDepth = 0; savedDepth = 0; redoDepth = 0; dirty = false }
+    // Queued package ops / owed write-back: dirty without touching
+    // edit depth (markDirty phantom edit corrupted undo ledger).
+    var unsavedOps by mutableStateOf(false)
+    fun refreshDirty() { dirty = editDepth != savedDepth || unsavedOps }
+    var structuralTick by mutableIntStateOf(0)
     var saving by mutableStateOf(false)
     // Package-op transaction (save -> OOXML edit -> reload): all engine
     // input is blocked so edits cannot land in the document being
@@ -191,7 +196,7 @@ object EditBus {
         lastTickAt = 0L
         pendingSyncRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSyncRunnable = null
-        editing = false; markClean(); saving = false; packageBusy = false; status = ""; composingText = ""
+        editing = false; unsavedOps = false; structuralTick = 0; markClean(); saving = false; packageBusy = false; status = ""; composingText = ""
         states = emptyMap(); cellFormula = ""; cellAddress = ""
         cursorRect = null; cellRect = null; selectionRects = emptyList()
         cursorVisible = false; docReady = false; document = null; format = null
@@ -473,10 +478,10 @@ object EditBus {
             // engine no-ops and must not move the dirty ledger, or
             // the star sticks on (or clears) with no real change.
             ".uno:Undo" -> if (editDepth > 0) {
-                editDepth--; redoDepth++; dirty = editDepth != savedDepth
+                editDepth--; redoDepth++; refreshDirty()
             }
             ".uno:Redo" -> if (redoDepth > 0) {
-                editDepth++; redoDepth--; dirty = editDepth != savedDepth
+                editDepth++; redoDepth--; refreshDirty()
             }
             else -> if (mutating) markDirty()
         }
@@ -637,6 +642,9 @@ object EditBus {
     // commit any cell draft first so LOK-queue order is draft, then op,
     // then parts refresh on the same single thread.
     fun structuralUno(command: String, args: String? = null, goToPart: Int = -1) {
+        // Structural change invalidates queued package-op addresses
+        // (slide index / sheet name / range): activity clears queue.
+        structuralTick++
         commitCellEdit()
         uno(command, args)
         OfficeRenderer.post {
@@ -654,12 +662,22 @@ object EditBus {
         if (!docReady) { onDone(false, "Document not ready"); return }
         val doc = document ?: run { onDone(false, "Document not ready"); return }
         saving = true
+        BgLog.logSync("save", "saveTo queued ext=$formatExt")
         OfficeRenderer.post {
             var saveErr = ""
+            // Native saveAs on stress files died on device (Sauce
+            // 0.10.1/0.10.2, plain Save included): sync breadcrumbs
+            // pin the exact stage, gc + no post-save repaint keep
+            // native memory/paint pressure off the store path.
+            val rt = Runtime.getRuntime()
+            BgLog.logSync("save", "saveAs start heapFreeMB=" +
+                (rt.freeMemory() / 1048576) + " heapMaxMB=" + (rt.maxMemory() / 1048576))
+            System.gc()
             val ok = try { doc.saveAs(temp, formatExt); temp.isFile && temp.length() > 0 }
                 catch (t: Throwable) { saveErr = "${t.javaClass.simpleName}: ${t.message}"; false }
-            BgLog.log("edit", "saveTo ok=$ok")
-            forceInvalidate("save", immediate = true)
+            BgLog.logSync("save", "saveAs done ok=$ok bytes=" +
+                (if (temp.isFile) temp.length() else -1) +
+                if (saveErr.isBlank()) "" else " err=$saveErr")
             mainHandler.post {
                 // saving stays TRUE until the caller's onDone finishes
                 // the file replace/write-back/reload. Clearing it here
