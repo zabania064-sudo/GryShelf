@@ -1,9 +1,15 @@
 package com.grimm.gryshelf
 
-// PDF annotate / form-fill / sign (v0.6) via PdfBox-Android 2.0.27.0
+// PDF annotate / form-fill / sign via PdfBox-Android 2.0.27.0
 // (Apache-2.0). Existing PDF text is NOT edited (honest limit): notes, ink,
 // highlight, signature stamp, and AcroForm values are written into the PDF.
-// BouncyCastle excluded for size: encrypted PDFs fail with a clear message.
+// Encryption + PKI (PdfSecurity.kt, BouncyCastle 1.78.1): password and
+// certificate-encrypted PDFs open with credentials held in memory only;
+// protection can be set/changed/removed, documents can be digitally
+// signed (CMS/PKCS#7) and signatures verified. OCR (PdfOcr.kt,
+// Tesseract 5 + eng/fil tessdata_fast) adds an invisible text layer to
+// scanned pages. Saving an encrypted PDF without a protection change
+// is incremental, preserving the original passwords exactly.
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.os.Bundle
@@ -160,7 +166,7 @@ private val WINANSI_EXTRA = setOf(
     '\u02C6', '\u2030', '\u0160', '\u2039', '\u0152', '\u017D', '\u2018',
     '\u2019', '\u201C', '\u201D', '\u2022', '\u2013', '\u2014', '\u02DC',
     '\u2122', '\u0161', '\u203A', '\u0153', '\u017E', '\u0178')
-private fun winAnsiStampText(text: String): String = text.mapNotNull { ch ->
+fun winAnsiStampText(text: String): String = text.mapNotNull { ch ->
     when {
         ch == '\r' -> null
         ch == '\t' -> ' '
@@ -228,11 +234,40 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
     var annotEdits by remember { mutableStateOf<Map<AnnotRef, String>>(emptyMap()) }
     var annotEditTarget by remember { mutableStateOf<AnnotRef?>(null) }
     var annotEditText by remember { mutableStateOf("") }
+    // Encryption/PKI session state. Credentials live in memory only,
+    // never persisted or logged.
+    var creds by remember { mutableStateOf<PdfSecurity.Credentials?>(null) }
+    var needsCreds by remember { mutableStateOf(false) }
+    var credPromptDismissed by remember { mutableStateOf(false) }
+    var credError by remember { mutableStateOf("") }
+    var passwordDraft by remember { mutableStateOf("") }
+    var docInfo by remember { mutableStateOf<PdfSecurity.Info?>(null) }
+    // Protection change applied on next Save: keep|password|recipient|none
+    var protectionMode by remember { mutableStateOf("keep") }
+    var newUserPw by remember { mutableStateOf("") }
+    var newOwnerPw by remember { mutableStateOf("") }
+    var permPrint by remember { mutableStateOf(true) }
+    var permCopy by remember { mutableStateOf(true) }
+    var permModify by remember { mutableStateOf(false) }
+    var recipientCertBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var recipientName by remember { mutableStateOf("") }
+    var identityBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var identityName by remember { mutableStateOf("") }
+    var identityPw by remember { mutableStateOf("") }
+    var identityInfo by remember { mutableStateOf("") }
+    var signReason by remember { mutableStateOf("") }
+    var sigReports by remember { mutableStateOf<List<String>>(emptyList()) }
+    var newIdentityName by remember { mutableStateOf("") }
+    var newIdentityPw by remember { mutableStateOf("") }
+    // OCR session state.
+    var ocrLang by remember { mutableStateOf("eng") }
+    var ocrText by remember { mutableStateOf("") }
+    var ocrRunning by remember { mutableStateOf(false) }
     // Flatten alone is a change: it used to require a field edit too,
     // so toggling flatten and saving silently did nothing.
     val dirty = pending.isNotEmpty() || fieldValues.isNotEmpty() ||
         annotDeletes.isNotEmpty() || annotEdits.isNotEmpty() ||
-        (flatten && fields.isNotEmpty())
+        (flatten && fields.isNotEmpty()) || protectionMode != "keep"
     // Checker fix (0.9.3): compress/extract wrote beside the working
     // file, which for content:// originals is an invisible cache copy.
     // Deliver via SAF picker for those, beside the file otherwise.
@@ -259,6 +294,110 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
             }
         }
     }
+    fun readUriBytes(uri: android.net.Uri): ByteArray? = try {
+        ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+    } catch (t: Throwable) { null }
+    fun uriDisplayName(uri: android.net.Uri): String {
+        var name = uri.lastPathSegment ?: "file"
+        try {
+            ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(
+                    android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) name = c.getString(idx) ?: name
+            }
+        } catch (t: Throwable) { /* keep segment name */ }
+        return name
+    }
+    val identityPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val bytes = readUriBytes(uri)
+            if (bytes == null || bytes.isEmpty()) {
+                msg = "Could not read that identity file"
+            } else {
+                identityBytes = bytes
+                identityName = uriDisplayName(uri)
+                identityInfo = ""
+                msg = "Identity loaded: $identityName. Enter its password."
+            }
+        }
+    }
+    val recipientPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val bytes = readUriBytes(uri)
+            if (bytes == null || bytes.isEmpty()) {
+                msg = "Could not read that certificate file"
+            } else {
+                scope.launch {
+                    val parsed = withContext(Dispatchers.IO) {
+                        try { PdfSecurity.parseCertificate(bytes).subjectX500Principal.name }
+                        catch (t: Throwable) { null }
+                    }
+                    if (parsed == null) {
+                        msg = "That file is not an X.509 certificate (.cer/.crt/.pem)"
+                    } else {
+                        recipientCertBytes = bytes
+                        recipientName = parsed
+                        msg = "Recipient: $parsed"
+                    }
+                }
+            }
+        }
+    }
+    val createIdentityLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/x-pkcs12")) { uri ->
+        if (uri != null) {
+            msg = "Creating identity..."
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    try {
+                        val bytes = PdfSecurity.createIdentity(
+                            newIdentityName, newIdentityPw)
+                        ctx.contentResolver.openOutputStream(uri, "wt")?.use {
+                            it.write(bytes)
+                        } ?: error("no output stream")
+                        bytes
+                    } catch (t: Throwable) { null }
+                }
+                if (result != null) {
+                    identityBytes = result
+                    identityName = uriDisplayName(uri)
+                    identityPw = newIdentityPw
+                    newIdentityPw = ""
+                    msg = "Identity created and loaded. Keep the .p12 " +
+                        "file and its password safe; export the .cer " +
+                        "to share as a recipient."
+                } else {
+                    msg = "Identity creation failed: check name and " +
+                        "password (8+ characters), and destination."
+                }
+            }
+        }
+    }
+    val exportCertLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pkix-cert")) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        val bytes = identityBytes ?: error("no identity")
+                        val identity = PdfSecurity.loadIdentity(bytes, identityPw)
+                        ctx.contentResolver.openOutputStream(uri, "wt")?.use {
+                            it.write(PdfSecurity.certificatePem(
+                                identity.certificate).toByteArray())
+                        } ?: error("no output stream")
+                        true
+                    } catch (t: Throwable) { false }
+                }
+                msg = if (ok) "Certificate exported. Share the .cer " +
+                    "freely; it cannot open or sign anything by itself."
+                else "Certificate export failed: load identity and " +
+                    "enter its password first."
+            }
+        }
+    }
+
     fun deliverPdf(temp: File, suggested: String, doneMsg: String) {
         val scheme = docUri.takeIf { it.isNotBlank() }
             ?.let { android.net.Uri.parse(it).scheme }
@@ -301,7 +440,24 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
         return Offset(o.x * sx, boxSize.height - o.y * sy)
     }
 
-    LaunchedEffect(file, page, reloadTick, zoom) {
+    // Encryption probe: drives the credential prompt, the Secure
+    // panel, and permission guards. Runs before render effects read
+    // docInfo; render also falls back on its own if it races ahead.
+    LaunchedEffect(file, creds, reloadTick) {
+        val probe = withContext(Dispatchers.IO) {
+            val needs = PdfSecurity.needsCredentials(file, creds)
+            val info = if (needs) null else try {
+                PdfSecurity.load(file, creds).use { PdfSecurity.info(it) }
+            } catch (t: Throwable) { null }
+            needs to info
+        }
+        needsCreds = probe.first
+        if (probe.first) credPromptDismissed = false
+        docInfo = probe.second
+        if (probe.first) msg = "This PDF is encrypted. Enter its password or identity to open it."
+    }
+    LaunchedEffect(file, page, reloadTick, zoom, creds, needsCreds) {
+        if (needsCreds) return@LaunchedEffect
         val r = withContext(Dispatchers.IO) {
             try {
                 val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -320,14 +476,31 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                 val pts = Size(p.width.toFloat(), p.height.toFloat())
                 p.close(); renderer.close(); fd.close()
                 bmp to pts
-            } catch (t: Throwable) { null }
+            } catch (t: Throwable) {
+                // Encrypted (or PdfRenderer-hostile) file: render via
+                // PdfBox with the session credentials.
+                try {
+                    PdfSecurity.load(file, creds).use { doc ->
+                        count = doc.numberOfPages
+                        val idx = page.coerceIn(0, (doc.numberOfPages - 1).coerceAtLeast(0))
+                        val crop = doc.getPage(idx).cropBox
+                        val dpi = minOf(216f * zoom,
+                            2160f * 72f / crop.width.coerceAtLeast(1f))
+                        val bmp = PDFRenderer(doc).renderImageWithDPI(
+                            idx, dpi,
+                            com.tom_roush.pdfbox.rendering.ImageType.RGB)
+                        bmp to Size(crop.width, crop.height)
+                    }
+                } catch (t2: Throwable) { null }
+            }
         }
-        if (r != null) { bitmap = r.first; pagePts = r.second } else msg = "Could not render this PDF page"
+        if (r != null) { bitmap = r.first; pagePts = r.second }
+        else if (!needsCreds) msg = "Could not render this PDF page"
     }
-    LaunchedEffect(file, reloadTick) {
+    LaunchedEffect(file, reloadTick, creds, needsCreds) {
         fields = withContext(Dispatchers.IO) {
             try {
-                PDDocument.load(file).use { doc ->
+                PdfSecurity.load(file, creds).use { doc ->
                     val form = doc.documentCatalog.acroForm ?: return@use emptyList()
                     form.fieldIterator.asSequence()
                         .filter { !it.isReadOnly }
@@ -338,10 +511,10 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
         }
     }
 
-    LaunchedEffect(file, reloadTick) {
+    LaunchedEffect(file, reloadTick, creds, needsCreds) {
         outline = withContext(Dispatchers.IO) {
             try {
-                PDDocument.load(file).use { doc ->
+                PdfSecurity.load(file, creds).use { doc ->
                     val out = mutableListOf<Pair<String, Int>>()
                     fun walk(item: com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem?,
                              depth: Int) {
@@ -361,10 +534,10 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
             } catch (t: Throwable) { emptyList() }
         }
     }
-    LaunchedEffect(file, page, reloadTick) {
+    LaunchedEffect(file, page, reloadTick, creds, needsCreds) {
         annots = withContext(Dispatchers.IO) {
             try {
-                PDDocument.load(file).use { doc ->
+                PdfSecurity.load(file, creds).use { doc ->
                     if (page !in 0 until doc.numberOfPages) emptyList()
                     else doc.getPage(page).annotations.mapIndexed { i, a ->
                         AnnotRef(page, i, a.subtype ?: "Annot",
@@ -375,9 +548,81 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
         }
     }
 
+    fun permissionsFromToggles() =
+        com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission().apply {
+            setCanPrint(permPrint); setCanPrintFaithful(permPrint)
+            setCanExtractContent(permCopy); setCanExtractForAccessibility(permCopy)
+            setCanModify(permModify); setCanModifyAnnotations(true)
+            setCanFillInForm(true); setCanAssembleDocument(permModify)
+        }
+
+    // Write doc to temp honoring the protection choice. Keeping the
+    // original protection on an encrypted file MUST be incremental:
+    // a full save would need the owner password re-entered as both
+    // passwords, silently changing the document's security. The one
+    // exception is redaction, where incremental bytes would retain
+    // the redacted content, so it refuses and asks for an explicit
+    // protection choice (full rewrite) first.
+    fun writeProtected(doc: PDDocument, temp: File, mode: String,
+                       hasRedact: Boolean) {
+        when (mode) {
+            "password" -> {
+                PdfSecurity.protectWithPassword(doc, newUserPw, newOwnerPw,
+                    permissionsFromToggles())
+                doc.save(temp)
+            }
+            "recipient" -> {
+                val certBytes = recipientCertBytes
+                    ?: error("Pick a recipient certificate first (Secure panel)")
+                PdfSecurity.protectForRecipient(doc,
+                    PdfSecurity.parseCertificate(certBytes),
+                    permissionsFromToggles())
+                doc.save(temp)
+            }
+            "none" -> {
+                if (doc.isEncrypted) PdfSecurity.removeProtection(doc)
+                doc.save(temp)
+            }
+            else -> {
+                if (doc.isEncrypted) {
+                    if (hasRedact) error(
+                        "Redaction on an encrypted PDF needs a full rewrite " +
+                        "so old bytes are purged. In Secure, choose a " +
+                        "protection option (set password, recipient, or " +
+                        "remove), then save again.")
+                    java.io.FileOutputStream(temp).use { doc.saveIncremental(it) }
+                } else doc.save(temp)
+            }
+        }
+    }
+
     fun save(thenClose: Boolean) {
         if (saving) return
         if (searching) { msg = "Wait for the search to finish, then save."; return }
+        if (ocrRunning) { msg = "Wait for OCR to finish, then save."; return }
+        if (needsCreds) { msg = "Unlock this PDF first (Secure panel)."; return }
+        val info = docInfo
+        if (info != null && info.encrypted && !info.ownerAccess &&
+            !info.canModify && !info.canAnnotate) {
+            msg = "This PDF's permissions do not allow changes. " +
+                "Open it with the owner password to edit."
+            return
+        }
+        if (protectionMode != "keep" && info != null && info.encrypted &&
+            !info.ownerAccess) {
+            msg = "Changing protection needs the owner password. " +
+                "Reopen with it, or keep current protection."
+            return
+        }
+        if (protectionMode == "password" && newOwnerPw.isEmpty()) {
+            msg = "Set an owner password in Secure first (user password may be empty)."
+            return
+        }
+        if (protectionMode == "recipient" && recipientCertBytes == null) {
+            msg = "Pick a recipient certificate in Secure first."
+            return
+        }
+        val protectionSnapshot = protectionMode
         // Snapshot: marks added while the save runs (input is blocked,
         // but an in-progress gesture/keyboard can still land) must not
         // be wiped by the success clear below.
@@ -393,8 +638,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
             val result = withContext(Dispatchers.IO) {
                 try {
                     val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
-                    PDDocument.load(file).use { doc ->
-                        if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
+                    PdfSecurity.load(file, creds).use { doc ->
                         for (item in pendingSnapshot) {
                             val pg = doc.getPage(item.page.coerceIn(0, doc.numberOfPages - 1))
                             when (item) {
@@ -617,13 +861,22 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                             }
                             if (flattenSnapshot) form.flatten()
                         }
-                        doc.save(temp)
+                        writeProtected(doc, temp, protectionSnapshot,
+                            pendingSnapshot.any { it is Pending.Redact })
                     }
                     check(temp.length() > 0) { "empty output" }
                     val bak = File(file.parentFile, file.name + ".bak")
                     if (!bak.exists()) file.copyTo(bak)
                     check(temp.renameTo(file)) { "atomic rename failed" }
-                    "Saved into PDF (original kept once as ${file.name}.bak)"
+                    "Saved into PDF (original kept once as ${file.name}.bak)" +
+                        when (protectionSnapshot) {
+                            "password" -> ". Password protection set (AES-256)."
+                            "recipient" -> ". Encrypted for the recipient " +
+                                "certificate; only their identity opens it now."
+                            "none" -> ". Protection removed."
+                            else -> if (docInfo?.encrypted == true)
+                                ". Encryption and passwords preserved." else ""
+                        }
                 } catch (t: Throwable) { "Save failed: ${t.message}" }
             }
             saving = false
@@ -645,6 +898,22 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                 annotDeletes = annotDeletes - deleteSnapshot
                 annotEdits = annotEdits.filterKeys { it !in editSnapshot }
                 if (flattenSnapshot) flatten = false
+                if (protectionSnapshot != "keep") {
+                    // Session credentials follow the new protection so
+                    // the reload probe does not lock the user out of
+                    // the document they just saved.
+                    creds = when (protectionSnapshot) {
+                        "password" -> PdfSecurity.Credentials(password = newOwnerPw)
+                        "none" -> null
+                        "recipient" -> identityBytes?.let {
+                            PdfSecurity.Credentials(keyStoreBytes = it,
+                                keyStorePassword = identityPw)
+                        } ?: creds
+                        else -> creds
+                    }
+                    protectionMode = "keep"
+                    newUserPw = ""; newOwnerPw = ""
+                }
                 reloadTick++
                 if (thenClose) onClose()
             }
@@ -679,8 +948,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                     if (op == "extract") {
                         val base = file.nameWithoutExtension
                         val dest = File(ctx.cacheDir, "extract-$base-p${opPage + 1}.pdf")
-                        PDDocument.load(file).use { doc ->
-                            if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
+                        PdfSecurity.load(file, creds).use { doc ->
                             PDDocument().use { out ->
                                 out.importPage(doc.getPage(opPage.coerceIn(0, doc.numberOfPages - 1)))
                                 out.save(dest)
@@ -690,12 +958,14 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                         extractTemp = dest to "$base-p${opPage + 1}.pdf"
                         return@withContext Triple(
                             "Extracted page ${opPage + 1}" +
-                                if (wasDirty) " (unsaved marks not included)" else "", -1, false)
+                                (if (wasDirty) " (unsaved marks not included)" else "") +
+                                (if (docInfo?.encrypted == true)
+                                    " (extracted copy is not encrypted)" else ""),
+                            -1, false)
                     }
                     val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
                     var newPage = opPage
-                    PDDocument.load(file).use { doc ->
-                        if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
+                    PdfSecurity.load(file, creds).use { doc ->
                         val total = doc.numberOfPages
                         val idx = opPage.coerceIn(0, total - 1)
                         val pg = doc.getPage(idx)
@@ -727,7 +997,14 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                             }
                             else -> error("Unknown page operation")
                         }
-                        doc.save(temp)
+                        // Encrypted: incremental keeps passwords exact.
+                        // A deleted page's old bytes remain in file
+                        // history until a full rewrite (protection
+                        // change in Secure); the result message says so.
+                        if (doc.isEncrypted) {
+                            java.io.FileOutputStream(temp).use {
+                                doc.saveIncremental(it) }
+                        } else doc.save(temp)
                     }
                     check(temp.length() > 0) { "empty output" }
                     // Recheck before replacing the file: new unsaved
@@ -773,8 +1050,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                     val base = file.nameWithoutExtension
                     val dest = File(ctx.cacheDir, "compress-$base.pdf")
                     var downscaled = 0
-                    PDDocument.load(file).use { doc ->
-                        if (doc.isEncrypted) error("Encrypted PDF: not supported in this build")
+                    PdfSecurity.load(file, creds).use { doc ->
                         for (pg in doc.pages) {
                             val res = pg.resources ?: continue
                             for (name in res.xObjectNames.toList()) {
@@ -802,7 +1078,9 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                     } else {
                         ("Compressed copy {name}: ${before / 1024} KB to " +
                             "${after / 1024} KB" +
-                            if (downscaled > 0) " ($downscaled image(s) downscaled)" else "") to
+                            (if (downscaled > 0) " ($downscaled image(s) downscaled)" else "") +
+                            (if (docInfo?.encrypted == true)
+                                " (compressed copy is not encrypted)" else "")) to
                             (dest to "$base-compressed.pdf")
                     }
                 } catch (t: Throwable) { "Compress failed: ${t.message}" to null }
@@ -821,8 +1099,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
         scope.launch {
             val found = withContext(Dispatchers.IO) {
                 try {
-                    PDDocument.load(file).use { doc ->
-                        if (doc.isEncrypted) return@use emptyList<Pending>()
+                    PdfSecurity.load(file, creds).use { doc ->
                         val out = mutableListOf<Pending>()
                         for (i in 0 until minOf(doc.numberOfPages, 200)) {
                             if (doc.getPage(i).rotation % 360 != 0) continue
@@ -873,7 +1150,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
         scope.launch {
             val quads = withContext(Dispatchers.IO) {
                 try {
-                    PDDocument.load(file).use { doc ->
+                    PdfSecurity.load(file, creds).use { doc ->
                         if (pageIndex !in 0 until doc.numberOfPages) return@use emptyList()
                         // TextPosition coords are direction-adjusted;
                         // quad conversion assumes unrotated pages.
@@ -913,8 +1190,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
         scope.launch {
             val hits = withContext(Dispatchers.IO) {
                 try {
-                    PDDocument.load(file).use { doc ->
-                        if (doc.isEncrypted) return@use emptyList<Int>()
+                    PdfSecurity.load(file, creds).use { doc ->
                         (0 until doc.numberOfPages).filter { i ->
                             val stripper = PDFTextStripper().apply {
                                 sortByPosition = true
@@ -930,6 +1206,203 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
             searchResults = hits
             msg = if (hits.isEmpty()) "No pages contain \"$query\" (scanned pages have no text)"
                   else "Found on ${hits.size} page(s)"
+        }
+    }
+
+    fun tryUnlock(newCreds: PdfSecurity.Credentials, failMsg: String) {
+        if (saving || ocrRunning) return
+        msg = "Unlocking..."
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                !PdfSecurity.needsCredentials(file, newCreds)
+            }
+            if (ok) {
+                creds = newCreds
+                needsCreds = false
+                credError = ""
+                passwordDraft = ""
+                msg = "Unlocked."
+                reloadTick++
+            } else {
+                credError = failMsg
+                msg = failMsg
+            }
+        }
+    }
+
+    fun loadIdentityInfo() {
+        val bytes = identityBytes
+        if (bytes == null) { msg = "Pick an identity (.p12) first."; return }
+        scope.launch {
+            val info = withContext(Dispatchers.IO) {
+                try { PdfSecurity.loadIdentity(bytes, identityPw).describe() }
+                catch (t: Throwable) { null }
+            }
+            if (info != null) {
+                identityInfo = info
+                msg = "Identity verified."
+            } else msg = "Identity password wrong, or file is not a PKCS#12 identity."
+        }
+    }
+
+    fun signNow() {
+        if (saving || searching || ocrRunning) return
+        if (needsCreds) { msg = "Unlock this PDF first."; return }
+        if (dirty) { msg = "Save your marks first, then sign. Signing covers the saved file."; return }
+        val bytes = identityBytes
+        if (bytes == null) { msg = "Pick an identity (.p12) first."; return }
+        saving = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val identity = PdfSecurity.loadIdentity(bytes, identityPw)
+                    val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
+                    PdfSecurity.load(file, creds).use { doc ->
+                        java.io.FileOutputStream(temp).use { out ->
+                            PdfSecurity.sign(doc, identity, "",
+                                signReason.trim(), "", out)
+                        }
+                    }
+                    check(temp.length() > 0) { "empty output" }
+                    val bak = File(file.parentFile, file.name + ".bak")
+                    if (!bak.exists()) file.copyTo(bak)
+                    check(temp.renameTo(file)) { "atomic rename failed" }
+                    val reports = PdfSecurity.verifySignatures(file, creds)
+                        .map { it.describe() }
+                    "Digitally signed. " +
+                        (reports.lastOrNull() ?: "") to reports
+                } catch (t: Throwable) {
+                    "Signing failed: ${t.message}" to sigReports
+                }
+            }
+            saving = false
+            msg = result.first
+            sigReports = result.second
+            if (result.first.startsWith("Digitally signed")) reloadTick++
+        }
+    }
+
+    fun verifyNow() {
+        if (saving || ocrRunning) return
+        if (needsCreds) { msg = "Unlock this PDF first."; return }
+        msg = "Verifying signatures..."
+        scope.launch {
+            val reports = withContext(Dispatchers.IO) {
+                try {
+                    PdfSecurity.verifySignatures(file, creds)
+                        .map { it.describe() }
+                } catch (t: Throwable) {
+                    listOf("Verification failed: ${t.message}")
+                }
+            }
+            sigReports = reports
+            msg = if (reports.isEmpty())
+                "No digital signatures in this PDF."
+            else "Found ${reports.size} signature(s)."
+        }
+    }
+
+    // OCR: recognize-only preview, or write the invisible text layer
+    // (immediate atomic apply like page ops, so unsaved marks must be
+    // saved first). All-pages mode skips pages that already have a
+    // text layer and caps at 200 pages per run.
+    fun ocrRun(writeLayer: Boolean, allPages: Boolean) {
+        if (saving || searching || ocrRunning) return
+        if (needsCreds) { msg = "Unlock this PDF first."; return }
+        if (writeLayer && dirty) {
+            msg = "Save your marks first, then OCR."
+            return
+        }
+        val info = docInfo
+        if (writeLayer && info != null && info.encrypted &&
+            !info.ownerAccess && !info.canModify && !info.canAnnotate) {
+            msg = "This PDF's permissions do not allow changes."
+            return
+        }
+        val startPage = page
+        ocrRunning = true
+        msg = if (allPages) "OCR running on scanned pages..."
+              else "OCR running on page ${startPage + 1}..."
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                try {
+                    var done = 0; var skipped = 0; var failed = 0
+                    var wordsWritten = 0; var preview = ""
+                    var meanConf = 0; var lastError = ""
+                    var capped = false
+                    val temp = File(file.parentFile, ".gryshelf-pdf-" + file.name)
+                    PdfSecurity.load(file, creds).use { doc ->
+                        val total = doc.numberOfPages
+                        val targets = if (allPages) {
+                            capped = total > 200
+                            (0 until minOf(total, 200)).toList()
+                        } else listOf(startPage.coerceIn(0, total - 1))
+                        for (i in targets) {
+                            if (writeLayer && allPages &&
+                                PdfOcr.pageHasText(doc, i)) {
+                                skipped++; continue
+                            }
+                            try {
+                                val bmp = PdfOcr.renderPage(doc, i)
+                                val result = try {
+                                    PdfOcr.recognize(ctx, bmp, ocrLang)
+                                } finally { bmp.recycle() }
+                                if (i == startPage) {
+                                    preview = result.text
+                                    meanConf = result.meanConfidence
+                                }
+                                if (writeLayer) {
+                                    if (result.words.isEmpty()) skipped++
+                                    else {
+                                        wordsWritten += PdfOcr.addTextLayer(
+                                            doc, i, result)
+                                        done++
+                                    }
+                                } else done++
+                            } catch (t: Throwable) {
+                                failed++
+                                lastError = t.message ?: "OCR error"
+                            }
+                        }
+                        if (writeLayer && done > 0) {
+                            writeProtected(doc, temp, "keep", false)
+                        }
+                    }
+                    var wrote = false
+                    if (writeLayer && done > 0) {
+                        check(temp.length() > 0) { "empty output" }
+                        val bak = File(file.parentFile, file.name + ".bak")
+                        if (!bak.exists()) file.copyTo(bak)
+                        check(temp.renameTo(file)) { "atomic rename failed" }
+                        wrote = true
+                    }
+                    val summary = when {
+                        !writeLayer && done > 0 ->
+                            "OCR page ${startPage + 1}: mean confidence " +
+                                "$meanConf%. Preview below; add the text " +
+                                "layer to make it searchable."
+                        writeLayer && done > 0 ->
+                            "OCR text layer added to $done page(s), " +
+                                "$wordsWritten word(s)" +
+                                (if (skipped > 0) ", $skipped skipped " +
+                                    "(already had text or no words found)" else "") +
+                                (if (failed > 0) ", $failed failed" else "") +
+                                (if (capped) ". Capped at 200 pages per run." else "") +
+                                " Search now finds scanned text."
+                        else ->
+                            "OCR found no words" +
+                                (if (skipped > 0) " ($skipped page(s) skipped)" else "") +
+                                (if (lastError.isNotBlank()) ": $lastError" else "") + "."
+                    }
+                    Triple(summary, preview, wrote)
+                } catch (t: Throwable) {
+                    Triple("OCR failed: ${t.message}", "", false)
+                }
+            }
+            ocrRunning = false
+            msg = outcome.first
+            if (outcome.second.isNotBlank()) ocrText = outcome.second
+            if (outcome.third) reloadTick++
         }
     }
 
@@ -956,7 +1429,8 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                         "Form" to GIcon.Form),
                     listOf("Replace" to GIcon.Text, "Shape" to GIcon.Square,
                         "Sign" to GIcon.Sign, "Annots" to GIcon.List,
-                        "Pages" to GIcon.Grid, "Search" to GIcon.Search))) {
+                        "Pages" to GIcon.Grid, "Search" to GIcon.Search,
+                        "Secure" to GIcon.Gear))) {
                 Row(Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -970,6 +1444,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                                         "Field" -> "Drag a box to place a form field. Save writes it in."
                                         "Form" -> "Fill the form fields below."
                                         "Replace" -> "Drag a box over text to cover and retype it."
+                                        "Secure" -> "Encryption, digital signature, identity."
                                         else -> msg
                                     }
                                 }
@@ -1124,12 +1599,286 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                         tint = T.accent, bold = true) { runSearch() }
                     DialogIconAction(GIcon.Highlight,
                         "Highlight all matches (snapped to text)") { highlightAllMatches() }
+                    Spacer(Modifier.height(16.dp))
+                    Txt("OCR (scanned pages)", 13, T.text2, bold = true)
+                    Spacer(Modifier.height(4.dp))
+                    Txt("On-device Tesseract. Adding the text layer writes " +
+                        "invisible recognized words over the scan so search " +
+                        "and selection work. Save marks first.", 12, Dim)
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for ((lang, label) in PdfOcr.LANGUAGES) {
+                            DialogIconAction(GIcon.Text, label,
+                                tint = if (ocrLang == lang) T.accent else T.text,
+                                bold = ocrLang == lang) { ocrLang = lang }
+                        }
+                    }
+                    DialogIconAction(GIcon.Search,
+                        if (ocrRunning) "OCR running..." else "OCR this page (preview)",
+                        tint = T.accent) { ocrRun(false, false) }
+                    DialogIconAction(GIcon.Text,
+                        "OCR this page + add text layer") { ocrRun(true, false) }
+                    DialogIconAction(GIcon.Doc,
+                        "OCR all scanned pages + add text layer") { ocrRun(true, true) }
+                    if (ocrText.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Txt("Recognized text (page ${page + 1})", 13, T.text2, bold = true)
+                        Spacer(Modifier.height(4.dp))
+                        Txt(ocrText.take(3000), 13, T.text)
+                    }
                     Spacer(Modifier.height(8.dp))
                     for (hit in searchResults) {
                         DialogIconAction(GIcon.Doc, "Page ${hit + 1}") {
                             if (!saving) { page = hit; mode = "Note" }
                         }
                     }
+                }
+            } else if (mode == "Secure") {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    Txt("Encryption and signatures", 13, T.text2, bold = true)
+                    Spacer(Modifier.height(4.dp))
+                    Txt(when {
+                        needsCreds -> "Encrypted. Unlock below to view and edit."
+                        docInfo != null -> docInfo!!.describe()
+                        else -> "Checking..."
+                    }, 13, T.text)
+                    if (docInfo != null && docInfo!!.signatureCount > 0) {
+                        Txt("Editing after signing leaves the signature " +
+                            "valid for the signed version; verify shows " +
+                            "whether it still covers the whole file.",
+                            12, Dim)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    if (needsCreds) {
+                        Txt("Unlock", 13, T.text2, bold = true)
+                        Spacer(Modifier.height(4.dp))
+                        Column {
+                            BasicTextField(passwordDraft,
+                                { passwordDraft = it },
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    .padding(vertical = 12.dp)
+                                    .semantics { contentDescription = "PDF password" },
+                                textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                                cursorBrush = SolidColor(T.accent), singleLine = true,
+                                visualTransformation =
+                                    androidx.compose.ui.text.input.PasswordVisualTransformation())
+                            Box(Modifier.fillMaxWidth().height(1.dp)
+                                .background(T.outlineStrong))
+                        }
+                        if (credError.isNotBlank()) Txt(credError, 12, T.danger)
+                        DialogIconAction(GIcon.Check, "Unlock with password",
+                            tint = T.accent, bold = true) {
+                            tryUnlock(PdfSecurity.Credentials(
+                                password = passwordDraft),
+                                "Password wrong, or this PDF needs an identity file.")
+                        }
+                        Txt("Certificate-encrypted PDFs open with the " +
+                            "recipient identity (.p12) below instead.",
+                            12, Dim)
+                        Spacer(Modifier.height(12.dp))
+                    }
+                    Txt("Protection on next Save", 13, T.text2, bold = true)
+                    Spacer(Modifier.height(4.dp))
+                    for ((pm, label) in listOf(
+                            "keep" to "Keep current protection",
+                            "password" to "Set password (AES-256)",
+                            "recipient" to "Encrypt for recipient certificate",
+                            "none" to "Remove protection")) {
+                        DialogIconAction(
+                            if (protectionMode == pm) GIcon.Check else GIcon.Square,
+                            label,
+                            tint = if (protectionMode == pm) T.accent else T.text,
+                            bold = protectionMode == pm) {
+                            if (!saving) protectionMode = pm
+                        }
+                    }
+                    if (protectionMode == "password") {
+                        Txt("User password opens the PDF (may be empty for " +
+                            "permissions-only). Owner password controls " +
+                            "permissions and protection changes.", 12, Dim)
+                        Column {
+                            BasicTextField(newUserPw, { newUserPw = it },
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    .padding(vertical = 12.dp)
+                                    .semantics { contentDescription = "New user password" },
+                                textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                                cursorBrush = SolidColor(T.accent), singleLine = true,
+                                visualTransformation =
+                                    androidx.compose.ui.text.input.PasswordVisualTransformation())
+                            Box(Modifier.fillMaxWidth().height(1.dp)
+                                .background(T.outlineStrong))
+                            Txt("User password", 11, Dim)
+                            BasicTextField(newOwnerPw, { newOwnerPw = it },
+                                Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    .padding(vertical = 12.dp)
+                                    .semantics { contentDescription = "New owner password" },
+                                textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                                cursorBrush = SolidColor(T.accent), singleLine = true,
+                                visualTransformation =
+                                    androidx.compose.ui.text.input.PasswordVisualTransformation())
+                            Box(Modifier.fillMaxWidth().height(1.dp)
+                                .background(T.outlineStrong))
+                            Txt("Owner password (required)", 11, Dim)
+                        }
+                        DialogIconAction(if (permPrint) GIcon.Check else GIcon.Square,
+                            "Allow printing",
+                            tint = if (permPrint) T.accent else T.text) { permPrint = !permPrint }
+                        DialogIconAction(if (permCopy) GIcon.Check else GIcon.Square,
+                            "Allow copying text",
+                            tint = if (permCopy) T.accent else T.text) { permCopy = !permCopy }
+                        DialogIconAction(if (permModify) GIcon.Check else GIcon.Square,
+                            "Allow modifying",
+                            tint = if (permModify) T.accent else T.text) { permModify = !permModify }
+                        Txt("Annotations and form filling stay allowed. " +
+                            "Permissions bind readers that honor them; " +
+                            "the password is the real lock.", 12, Dim)
+                    }
+                    if (protectionMode == "recipient") {
+                        Txt("Only the holder of the recipient identity " +
+                            "(.p12) can open the saved PDF. RSA " +
+                            "certificates only.", 12, Dim)
+                        DialogIconAction(GIcon.Doc,
+                            if (recipientName.isBlank())
+                                "Pick recipient certificate (.cer)"
+                            else "Recipient: $recipientName") {
+                            try {
+                                recipientPicker.launch(arrayOf("*/*"))
+                            } catch (t: Throwable) {
+                                msg = "No file picker available"
+                            }
+                        }
+                    }
+                    if (protectionMode == "none") {
+                        Txt("Save writes the PDF unencrypted. Anyone with " +
+                            "the file can read it.", 12, T.danger)
+                    }
+                    if (protectionMode != "keep") {
+                        Txt("Protection change is pending. Press Save " +
+                            "(top right) to apply it.", 12, T.accent)
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Txt("Identity (PKCS#12)", 13, T.text2, bold = true)
+                    Spacer(Modifier.height(4.dp))
+                    DialogIconAction(GIcon.Doc,
+                        if (identityName.isBlank()) "Pick identity (.p12)"
+                        else "Identity: $identityName") {
+                        try {
+                            identityPicker.launch(arrayOf("*/*"))
+                        } catch (t: Throwable) {
+                            msg = "No file picker available"
+                        }
+                    }
+                    Column {
+                        BasicTextField(identityPw, { identityPw = it },
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .padding(vertical = 12.dp)
+                                .semantics { contentDescription = "Identity password" },
+                            textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                            cursorBrush = SolidColor(T.accent), singleLine = true,
+                            visualTransformation =
+                                androidx.compose.ui.text.input.PasswordVisualTransformation())
+                        Box(Modifier.fillMaxWidth().height(1.dp)
+                            .background(T.outlineStrong))
+                        Txt("Identity password", 11, Dim)
+                    }
+                    DialogIconAction(GIcon.Check, "Verify identity",
+                        tint = T.accent) { loadIdentityInfo() }
+                    if (needsCreds) {
+                        DialogIconAction(GIcon.Check, "Unlock with identity",
+                            tint = T.accent, bold = true) {
+                            val bytes = identityBytes
+                            if (bytes == null) msg = "Pick an identity (.p12) first."
+                            else tryUnlock(PdfSecurity.Credentials(
+                                keyStoreBytes = bytes,
+                                keyStorePassword = identityPw),
+                                "That identity does not open this PDF " +
+                                    "(wrong recipient or password).")
+                        }
+                    }
+                    if (identityInfo.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Txt(identityInfo, 12, T.text2)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Txt("Digital signature", 13, T.text2, bold = true)
+                    Spacer(Modifier.height(4.dp))
+                    Column {
+                        BasicTextField(signReason, { signReason = it },
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .padding(vertical = 12.dp)
+                                .semantics { contentDescription = "Signing reason" },
+                            textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                            cursorBrush = SolidColor(T.accent), singleLine = true)
+                        Box(Modifier.fillMaxWidth().height(1.dp)
+                            .background(T.outlineStrong))
+                        Txt("Reason (optional, e.g. Approved)", 11, Dim)
+                    }
+                    DialogIconAction(GIcon.Sign, "Sign PDF with identity",
+                        tint = T.accent, bold = true) { signNow() }
+                    DialogIconAction(GIcon.Check, "Verify signatures") { verifyNow() }
+                    for (report in sigReports) {
+                        Spacer(Modifier.height(4.dp))
+                        Txt(report, 12, T.text)
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Txt("Create identity", 13, T.text2, bold = true)
+                    Spacer(Modifier.height(4.dp))
+                    Txt("Self-signed RSA-2048 identity (.p12), valid 5 " +
+                        "years. It proves the file was signed by whoever " +
+                        "holds the .p12 and password, not who they are. " +
+                        "Share the exported .cer so others can encrypt " +
+                        "PDFs for you.", 12, Dim)
+                    Column {
+                        BasicTextField(newIdentityName, { newIdentityName = it },
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .padding(vertical = 12.dp)
+                                .semantics { contentDescription = "Identity name" },
+                            textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                            cursorBrush = SolidColor(T.accent), singleLine = true)
+                        Box(Modifier.fillMaxWidth().height(1.dp)
+                            .background(T.outlineStrong))
+                        Txt("Name (goes in the certificate)", 11, Dim)
+                        BasicTextField(newIdentityPw, { newIdentityPw = it },
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .padding(vertical = 12.dp)
+                                .semantics { contentDescription = "New identity password" },
+                            textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                            cursorBrush = SolidColor(T.accent), singleLine = true,
+                            visualTransformation =
+                                androidx.compose.ui.text.input.PasswordVisualTransformation())
+                        Box(Modifier.fillMaxWidth().height(1.dp)
+                            .background(T.outlineStrong))
+                        Txt("Password (8+ characters)", 11, Dim)
+                    }
+                    DialogIconAction(GIcon.Plus, "Create identity (.p12)",
+                        tint = T.accent, bold = true) {
+                        if (newIdentityName.isBlank() ||
+                            newIdentityPw.length < 8) {
+                            msg = "Enter a name and a password of 8+ characters."
+                        } else {
+                            try {
+                                createIdentityLauncher.launch(
+                                    newIdentityName.trim()
+                                        .replace(Regex("[^A-Za-z0-9._-]"), "_") +
+                                        ".p12")
+                            } catch (t: Throwable) {
+                                msg = "No destination picker available"
+                            }
+                        }
+                    }
+                    DialogIconAction(GIcon.Share,
+                        "Export my certificate (.cer)") {
+                        if (identityBytes == null) {
+                            msg = "Pick or create an identity first."
+                        } else {
+                            try {
+                                exportCertLauncher.launch("certificate.cer")
+                            } catch (t: Throwable) {
+                                msg = "No destination picker available"
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
                 }
             } else if (mode == "Annots") {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -1481,6 +2230,47 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                 }
             }
         }
+        if (needsCreds && !credPromptDismissed) {
+            DialogueWindow("Encrypted PDF",
+                "This PDF is encrypted. Enter its password, or use " +
+                    "an identity file in the Secure panel.",
+                onDismiss = { credPromptDismissed = true }) {
+                Spacer(Modifier.height(10.dp))
+                Column {
+                    BasicTextField(passwordDraft, { passwordDraft = it },
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .padding(vertical = 12.dp)
+                            .semantics { contentDescription = "PDF password" },
+                        textStyle = TextStyle(color = T.text, fontSize = 15.sp),
+                        cursorBrush = SolidColor(T.accent), singleLine = true,
+                        visualTransformation =
+                            androidx.compose.ui.text.input.PasswordVisualTransformation())
+                    Box(Modifier.fillMaxWidth().height(1.dp)
+                        .background(T.outlineStrong))
+                }
+                if (credError.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Txt(credError, 12, T.danger)
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Close") { onClose() }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Gear, "Identity") {
+                        credPromptDismissed = true
+                        mode = "Secure"
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Check, "Unlock",
+                        tint = T.accent, bold = true) {
+                        tryUnlock(PdfSecurity.Credentials(
+                            password = passwordDraft),
+                            "Password wrong, or this PDF needs an identity file.")
+                    }
+                }
+            }
+        }
         if (confirmDeletePage) {
             DialogueWindow("Delete page",
                 "Delete page ${page + 1} of $count? This saves immediately." +
@@ -1514,7 +2304,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
         // it, marks/nav/mode changes land mid-op and page indices
         // shift under them. Consumes every pointer event on top of
         // all content and dialogs; handler guards cover keyboard.
-        if (saving) {
+        if (saving || ocrRunning) {
             Box(Modifier.fillMaxSize().background(Color(0x66000000))
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
@@ -1525,7 +2315,8 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                 }
                 .semantics { contentDescription = "Working, input blocked" },
                 contentAlignment = androidx.compose.ui.Alignment.Center) {
-                Txt("Working...", 14, Paper, bold = true)
+                Txt(if (ocrRunning) "OCR running..." else "Working...",
+                    14, Paper, bold = true)
             }
         }
     }

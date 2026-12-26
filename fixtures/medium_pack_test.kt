@@ -63,5 +63,74 @@ fun main(args: Array<String>) {
             println("ok: $name XML well-formed (${entries.size} parts)")
         }
     }
+    // Hard pack: formula evaluator + goal seek
+    val cells = mapOf(
+        "A1" to SheetCell("A1", 2.0, null, null),
+        "A2" to SheetCell("A2", 3.0, null, null),
+        "A3" to SheetCell("A3", 4.0, null, null),
+        "B1" to SheetCell("B1", 7.0, null, "A1*3+1"),
+        "B2" to SheetCell("B2", 9.0, null, "SUM(A1:A3)"),
+        "B3" to SheetCell("B3", 1.0, null, "IF(A1>1,SUM(A1:A3),0)"),
+        "B4" to SheetCell("B4", 7.0, null, "SUMIF(A1:A3,\">2\")"),
+    )
+    val sheets = mapOf("Sheet1" to cells)
+    check(evaluateWithInput(sheets, "Sheet1", "B1", "A1", 5.0) == 16.0,
+        "formula eval with input override")
+    check(evaluateWithInput(sheets, "Sheet1", "B2", "A1", 10.0) == 17.0,
+        "formula SUM range")
+    check(evaluateWithInput(sheets, "Sheet1", "B3", "A1", 0.0) == 0.0,
+        "formula IF lazy branch")
+    check(evaluateWithInput(sheets, "Sheet1", "B4", "A1", 10.0) == 17.0,
+        "formula SUMIF criteria")
+    val solved = solveGoalSeek(sheets, "Sheet1", "B1", "A1", 16.0)
+    check(kotlin.math.abs(solved - 5.0) < 1e-6, "goal seek solves A1=5 ($solved)")
+    val noSolve = try {
+        solveGoalSeek(sheets, "Sheet1", "B1", "A2", 16.0); false
+    } catch (e: FormulaException) {
+        e.message!!.contains("does not change") }
+    check(noSolve, "goal seek rejects independent input")
+    val unsupported = try {
+        val bad = mapOf("Sheet1" to mapOf(
+            "A1" to SheetCell("A1", 1.0, null, null),
+            "B1" to SheetCell("B1", 1.0, null, "VLOOKUP(A1,A1:A3,1)")))
+        solveGoalSeek(bad, "Sheet1", "B1", "A1", 2.0); false
+    } catch (e: FormulaException) {
+        e.message!!.contains("VLOOKUP") }
+    check(unsupported, "goal seek names unsupported function")
+
+    // Hard pack: equation linear -> OMML
+    val omml = equationToOmml("x^2 + (a+b)/2 = sqrt(y) + alpha_1")
+    check(omml.contains("<m:oMath>") && omml.contains("<m:sSup>"),
+        "equation superscript OMML")
+    check(omml.contains("<m:f>") && omml.contains("<m:rad>"),
+        "equation fraction + radical OMML")
+    check(omml.contains("<m:sSub>") && omml.contains("α"),
+        "equation subscript + greek OMML")
+    val badEq = try { equationToOmml("x +"); false }
+        catch (e: IllegalArgumentException) { true }
+    check(badEq, "equation rejects trailing operator")
+    check(equationToOmml("frac(a, b)").contains("<m:f>"), "equation frac()")
+
+    // Hard pack: chart + shape readers
+    val chartXml = """<c:chartSpace xmlns:c="urn:c" xmlns:a="urn:a"><c:chart>""" +
+        """<c:title><c:tx><c:rich><a:p><a:r><a:t>Sales</a:t></a:r></a:p></c:rich></c:tx></c:title>""" +
+        """<c:plotArea><c:barChart><c:ser><c:idx val="0"/>""" +
+        """<c:tx><c:strRef><c:f>Sheet1!${'$'}C${'$'}1</c:f><c:strCache><c:pt idx="0"><c:v>Amount</c:v></c:pt></c:strCache></c:strRef></c:tx>""" +
+        """<c:val><c:numRef><c:f>Sheet1!${'$'}C${'$'}2:${'$'}C${'$'}3</c:f>""" +
+        """<c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache>""" +
+        """</c:numRef></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"""
+    val info = parseChartInfo("xl/charts/chart1.xml", chartXml)
+    check(info.title == "Sales" && info.seriesName == "Amount",
+        "chart info title/series")
+    check(info.values == listOf(10.0, 20.0) && info.valueRef.contains("C"),
+        "chart info values/ref")
+    val pptxFile = File(outDir, "blank.pptx")
+    val shapes = readSlideShapes(pptxFile, 0)
+    check(shapes.size == 2 && shapes[0].kind == "shape",
+        "slide shapes read: $shapes")
+    check(readSlideSize(pptxFile).first == 9144000L, "slide size read")
+    check(parseRangeRef("b9:a1")!!.first.ref == "A1", "range corners")
+    check(colLetters(28) == "AB" && colIndex("AB") == 28, "column letters")
+
     println("ALL MEDIUM PACK TESTS PASS")
 }

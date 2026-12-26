@@ -164,36 +164,62 @@ fun App(db: Db, viewUri: String?) {
     var screen by remember { mutableStateOf<Screen>(Screen.Tabs) }
     var tab by remember { mutableStateOf(0) }
     var librarySelecting by remember { mutableStateOf(false) }
+    var createType by remember { mutableStateOf<String?>(null) }
+    var creating by remember { mutableStateOf(false) }
     var refresh by remember { mutableStateOf(0) }
     var status by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
 
     fun openDoc(doc: Doc) { db.touch(doc.uri); screen = Screen.Reader(doc.copy(lastOpened = System.currentTimeMillis())) }
-    fun createNew(type: String) {
-        // Blank document in app Documents storage, indexed and opened
-        // straight in the editor. Unique name, never overwrites.
+    fun createNew(template: DocTemplate, rawName: String) {
+        // Blank or template document, saved under Documents/GryShelf,
+        // indexed, and opened straight in the editor. Public Documents
+        // when all-files access is granted (visible in Files, survives
+        // uninstall), otherwise the app Documents folder. Unique name,
+        // never overwrites; double-taps cannot create duplicates.
+        if (creating) return
+        creating = true
+        val base = sanitizeDocName(rawName, template.defaultTitle)
         scope.launch {
             val doc = withContext(Dispatchers.IO) {
-                try {
-                    val dir = File(ctx.getExternalFilesDir(
-                        android.os.Environment.DIRECTORY_DOCUMENTS) ?: ctx.filesDir,
-                        "GryShelf").apply { mkdirs() }
-                    val ext = type.lowercase()
+                fun writeTo(dir: File): File {
+                    check(dir.mkdirs() || dir.isDirectory) { "cannot create ${dir.path}" }
+                    val ext = template.type.lowercase()
                     var n = 1
-                    var file = File(dir, "Untitled.$ext")
-                    while (file.exists()) { n++; file = File(dir, "Untitled-$n.$ext") }
-                    file.writeBytes(blankDocumentBytes(type, file.nameWithoutExtension))
-                    check(file.length() > 0) { "empty document" }
+                    var file = File(dir, "$base.$ext")
+                    while (file.exists()) { n++; file = File(dir, "$base-$n.$ext") }
+                    try {
+                        file.writeBytes(templateBytes(template, base))
+                        check(file.length() > 0) { "empty document" }
+                    } catch (t: Throwable) { file.delete(); throw t }
+                    return file
+                }
+                try {
+                    val appDir = File(ctx.getExternalFilesDir(
+                        Environment.DIRECTORY_DOCUMENTS) ?: ctx.filesDir, "GryShelf")
+                    val file = if (android.os.Build.VERSION.SDK_INT >= 30 &&
+                        Environment.isExternalStorageManager()) {
+                        try {
+                            writeTo(File(Environment.getExternalStoragePublicDirectory(
+                                Environment.DIRECTORY_DOCUMENTS), "GryShelf"))
+                        } catch (t: Throwable) {
+                            ErrLog.add("create-new-public", t); writeTo(appDir)
+                        }
+                    } else writeTo(appDir)
                     val uri = Uri.fromFile(file).toString()
-                    val d = Doc(uri, file.name, ext, type, file.length(),
-                        file.lastModified(), "created", "", "", "", 0, "")
+                    val d = Doc(uri, file.name, template.type.lowercase(), template.type,
+                        file.length(), file.lastModified(), "created", "", "", "", 0, "")
                     db.upsert(d); db.touch(uri)
                     d
                 } catch (t: Throwable) { ErrLog.add("create-new", t); null }
             }
+            creating = false
             if (doc != null) { status = "Created ${doc.name}"; refresh++
-                screen = Screen.Editor(doc) }
-            else status = "Could not create a new $type document"
+                createType = null; screen = Screen.Editor(doc) }
+            else {
+                status = "Could not create a new ${template.type} document"
+                Toast.makeText(ctx, status, Toast.LENGTH_LONG).show()
+            }
         }
     }
     fun openBookmark(b: Bookmark) {
@@ -307,6 +333,10 @@ fun App(db: Db, viewUri: String?) {
                     IconBtn(GIcon.Back, "Back") { screen = Screen.Tabs }
                     Spacer(Modifier.width(8.dp)); TypeBadge(s.type, compact = true, w = 34.dp, h = 42.dp); Spacer(Modifier.width(12.dp)); SerifTxt(s.type, Tok.screenTitle, T.text)
                 }
+                if (s.type in CREATABLE_TYPES) {
+                    Spacer(Modifier.height(12.dp))
+                    Btn("Create new ${s.type}", fill = true, wide = true) { createType = s.type }
+                }
                 Spacer(Modifier.height(12.dp))
                 val docs = remember(refresh, s.type) { db.byType(s.type) }
                 if (docs.isEmpty()) Txt("Nothing indexed yet.", 14, Dim)
@@ -325,7 +355,7 @@ fun App(db: Db, viewUri: String?) {
                             when (page) {
                                 0 -> HomeTab(db, refresh, status, onRescan = { rescanAll() },
                                     onType = { screen = Screen.TypeList(it) }, onDoc = { openDoc(it) },
-                                    onCreate = { createNew(it) },
+                                    onCreate = { createType = it },
                                     onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
                                 1 -> RecentTab(db, refresh, onDoc = { openDoc(it) },
                                     onEdit = { d -> db.touch(d.uri); screen = Screen.Editor(d) })
@@ -370,6 +400,70 @@ fun App(db: Db, viewUri: String?) {
                     }
                 }
             }
+        }
+        createType?.let { type ->
+            TemplatePickerDialog(type, creating,
+                onDismiss = { if (!creating) createType = null }) { template, name ->
+                // Picker stays open (button shows Creating...) until the
+                // file is saved; createNew closes it on success and
+                // leaves it up for retry on failure.
+                createNew(template, name)
+            }
+        }
+    }
+}
+
+// Blank-or-template picker for document creation. Selecting a template
+// prefills the file name until the user types their own; Create saves
+// to Documents/GryShelf and opens the editor (see createNew).
+@Composable fun TemplatePickerDialog(type: String, creating: Boolean,
+                                   onDismiss: () -> Unit,
+                                   onCreate: (DocTemplate, String) -> Unit) {
+    val templates = remember(type) { templatesFor(type) }
+    var selected by remember(type) { mutableStateOf(templates.first()) }
+    var name by remember(type) { mutableStateOf(templates.first().defaultTitle) }
+    var nameTouched by remember(type) { mutableStateOf(false) }
+    DialogueWindow("New $type",
+        "Blank, or start from a template. It saves to Documents/GryShelf and opens in the editor.",
+        onDismiss = onDismiss) {
+        Spacer(Modifier.height(14.dp))
+        Field(name, "File name", Modifier.fillMaxWidth()) { name = it; nameTouched = true }
+        Spacer(Modifier.height(4.dp))
+        Txt(".${type.lowercase()} is added automatically. Existing files are never overwritten.",
+            12, T.text3)
+        Spacer(Modifier.height(12.dp))
+        Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+            templates.forEach { t ->
+                val sel = t.id == selected.id
+                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (sel) T.s4 else T.s1)
+                    .then(if (sel) Modifier.border(1.dp, T.accent, RoundedCornerShape(14.dp))
+                          else Modifier)
+                    .clickable {
+                        selected = t
+                        if (!nameTouched) name = t.defaultTitle
+                    }
+                    .semantics { role = Role.RadioButton; this.selected = sel
+                        contentDescription = "${t.name}. ${t.description}" }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Txt(t.name, 15, T.text, bold = sel, maxLines = 1)
+                        Txt(t.description, 13, T.text2, maxLines = 1)
+                    }
+                    if (sel) Icon(GIcon.Check, T.accent, 20)
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically) {
+            WordAction("Cancel") { onDismiss() }
+            Spacer(Modifier.width(8.dp))
+            WordAction(if (creating) "Creating..." else "Create and open",
+                primary = true, enabled = !creating) { onCreate(selected, name) }
         }
     }
 }
@@ -476,9 +570,11 @@ fun HomeTab(db: Db, refresh: Int, status: String, onRescan: () -> Unit,
             }
             Spacer(Modifier.height(16.dp))
             SectionLabel("Create new")
+            Spacer(Modifier.height(4.dp))
+            Txt("Blank, or start from a template.", 12, T.text2)
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (t in listOf("DOCX", "XLSX", "PPTX", "PDF")) {
+                for (t in CREATABLE_TYPES) {
                     Box(Modifier.weight(1f)) {
                         Chip(t, false) { onCreate(t) }
                     }

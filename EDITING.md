@@ -99,3 +99,109 @@
   (10k-row XLSX ops ~1.7s, 60-slide PPTX ops ~0.6s, XML validated,
   openpyxl reads named ranges + 2 CF rules). Invalid ops leave the
   file byte-identical. Device test still owed before claims.
+
+# GryShelf v0.10.4 hard pack (2026-12-26, device UNVERIFIED)
+- All deferred package ops (PackageOps.kt) + pure logic
+  (MediumPack.kt), queued per session, re-applied idempotently
+  after every save, NO editor reload (v0.10.3 rule). Dialogs in
+  OfficeActivity FormatPanel; reopen to see results.
+- Excel pivot create: real pivotCacheDefinition/Records +
+  pivotTableDefinition (cacheField name+caption, dataField fld=)
+  plus cached summary cells. LibreOffice round-trip verified on
+  VM: row/data fields import, values 15/27/42 recompute.
+- Excel goal seek: formula evaluator (arithmetic, refs/ranges,
+  SUM/AVERAGE/MIN/MAX/COUNT/COUNTA/PRODUCT, SUMIF/COUNTIF,
+  IF/IFERROR lazy, AND/OR/NOT, ABS/SQRT/POWER/ROUND/INT/MOD,
+  EXP/LN/LOG, trig) + secant/bisection solver, computed from the
+  just-saved package; unsupported functions fail by name.
+  fullCalcOnLoad set so dependents refresh on open.
+- Excel slicer workaround: no floating slicer box (engine drops
+  slicer caches); tap-a-value chips drive autoFilter criteria +
+  hidden non-matching rows, clear restores.
+- Word TOC insert: TOC field + cached entries from Heading 1-3,
+  hyperlink bookmarks at headings, TOC styles, updateFields for
+  page numbers on open. Re-apply replaces the marked block.
+- Word equation edit: linear text (x^2, x_1, a/b, sqrt, frac,
+  Greek) -> OMML; existing equations read back to linear form and
+  replaced in place. VM LibreOffice has no Math component, so
+  OMML import is UNVERIFIED there; structure matches MS example.
+- Chart edit (XLSX/PPTX/DOCX): title, first series name, first
+  series values written to referenced source cells (embedded
+  workbook for PPTX/DOCX) + chart cache updated.
+- PPTX shape handles: shape list from saved slide, drag move +
+  corner-drag resize on a slide-proportioned canvas, nudge/size/
+  rotate steppers, absolute EMU transform op.
+- Comments: Word (comments.xml + range anchor paragraph), Excel
+  (legacy comments + VML note shapes + legacyDrawing), PowerPoint
+  (commentAuthors + per-slide comments). Deduped on re-apply.
+- Tests: medium_pack_test + package_ops_test JVM pass (crafted
+  fixtures + stress pivot 1000 rows ~1.1s, stress TOC), XML
+  validated, LibreOffice VM converts/round-trips pivot, TOC,
+  comments. Full APK compile vc90; device retest owed.
+
+# GryShelf PDF OCR + PKI/encryption (2026-12-26, device UNVERIFIED)
+- Deps added to libs/ (gitignored, vendored locally; build.sh picks up
+  libs/*.aar|jar and assets automatically, no build.sh change):
+  - bcprov/bcpkix/bcutil-jdk18on 1.78.1 from Maven Central
+    (org.bouncycastle), sha256 bcprov add5915e..., bcpkix 4b48ea08...,
+    bcutil d9fa56f9...
+  - tesseract4android 4.7.0 AAR (non-OpenMP) from JitPack
+    com.github.adaptech-cz.Tesseract4Android:tesseract4android:4.7.0,
+    sha256 e1f6d4b5...; arm64 .so set ~7MB lands via existing jni copy.
+  - assets/tessdata/{eng,fil}.traineddata from tessdata_fast
+    (eng 4.1MB sha256 7d4322bd..., fil 1.8MB sha256 2b17f680...).
+  - License notices in assets/licenses/{bouncycastle,tesseract}-NOTICE.txt.
+- PdfSecurity.kt (pure JVM, no Android imports): BouncyCastle provider
+  replaces Android's stripped BC; open password PDFs (AES-256 V5/R6 +
+  legacy) and certificate-encrypted PDFs (PKCS#12 identity); set/change/
+  remove password protection with print/copy/modify permissions;
+  encrypt for an RSA recipient certificate; create self-signed RSA-2048
+  identity (.p12) + export .cer PEM; digital signature (detached
+  CMS/PKCS#7, incremental) and verification (digest validity, signer,
+  self-signed flag, whole-file coverage). PdfBox load() 4th arg is the
+  key ALIAS and the password doubles as PKCS#12 password (bytecode-verified).
+- Save semantics: keeping original protection on an encrypted PDF saves
+  incrementally (passwords preserved exactly; a full save would silently
+  change them). Redaction refuses incremental (old bytes would retain
+  redacted content) and asks for an explicit protection choice first.
+  Extract/compress copies of encrypted PDFs are plain and say so.
+  Permission-restricted PDFs (no modify/annotate, no owner access)
+  block save; protection changes need owner access.
+- PdfOcr.kt: Tesseract 5, PSM_AUTO, eng or eng+fil; page rendered
+  ~300dpi capped 2600px wide GRAY; words written as invisible text
+  layer (rendering mode 3, per-word horizontal scaling to the scan
+  box). Search panel: preview, OCR page + layer, OCR all scanned
+  pages (skips pages with >=40 chars of existing text, cap 200/run).
+  Rotated pages refused for the layer, same rule as text-snap.
+- PdfEditActivity: Secure mode (toolbar row 2) with unlock (password
+  or identity), protection-on-save choices, identity pick/verify,
+  sign, verify, create identity, export certificate; credential
+  prompt dialog on encrypted open; encrypted rendering falls back to
+  PdfBox (PdfRenderer cannot open encrypted files); credentials held
+  in memory only. Readers.kt (read-only viewer) still cannot open
+  encrypted PDFs; Edit PDF entry is the path.
+- Tests: fixtures/pdf_security_test.kt JVM ALL PASS (25 checks:
+  AES-256 user/owner, wrong password, incremental preservation,
+  decrypt, identity, PEM/DER, PubSec round-trip, sign/verify, tamper
+  detected, sign-while-encrypted). Full kotlinc compile pass.
+  OCR native run + on-device BC provider behavior UNVERIFIED until
+  device test (Sauce/phone): first OCR run copies traineddata to
+  filesDir/tesseract/tessdata.
+
+# GryShelf creation templates + v0.11.0 full pack (2026-12-26, device UNVERIFIED)
+- DocTemplates.kt: 22 creation templates (blank + named per type).
+  DOCX resume/letter/report/invoice/meeting, XLSX budget/invoice/
+  expenses/inventory/grades (formulas with cached values), PPTX
+  presentation/pitch/lesson/update, PDF letter/report/invoice/
+  certificate. Pure zip/XML + hand-built PDF generation, no engine.
+- MainActivity create flow: template picker with editable name
+  (sanitized, never overwrites, double-tap guarded), saves to
+  Documents/GryShelf when all-files access is granted, else app
+  Documents; indexed and opened straight in the editor.
+- v0.11.0 (vc91) ships the hard pack + PDF OCR/PKI + templates as
+  one full pack. Checker audit: JVM suites medium/package-ops
+  (stress pivot 1000 rows)/doc-templates (22, LibreOffice converts
+  resume/invoice/pitch/grades)/pdf-security (25 checks) all pass;
+  sev2 fixed: readSlideSize coerces zero cx/cy (shape-canvas
+  divide-by-zero on malformed PPTX). No INTERNET permission.
+  Device test still owed (Sauce/phone) before claims.

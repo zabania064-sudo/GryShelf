@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.horizontalScroll
@@ -60,6 +61,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.grimm.gryshelf.office.DocInputView
@@ -935,6 +937,15 @@ class OfficeActivity : ComponentActivity() {
         var shapeOpen by remember { mutableStateOf(false) }
         var backgroundOpen by remember { mutableStateOf(false) }
         var confirmDeletePivot by remember { mutableStateOf(false) }
+        // Hard pack (v0.10.4) dialogs
+        var pivotOpen by remember { mutableStateOf(false) }
+        var goalSeekOpen by remember { mutableStateOf(false) }
+        var tocOpen by remember { mutableStateOf(false) }
+        var slicerOpen by remember { mutableStateOf(false) }
+        var equationOpen by remember { mutableStateOf(false) }
+        var chartOpen by remember { mutableStateOf(false) }
+        var shapeHandlesOpen by remember { mutableStateOf(false) }
+        var commentOpen by remember { mutableStateOf(false) }
         Column(Modifier.fillMaxWidth().heightIn(max = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.42f).dp)
             .verticalScroll(rememberScrollState())) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -947,12 +958,13 @@ class OfficeActivity : ComponentActivity() {
                         onPackageOp(PackageOp.WordReview(true)) }
                     ToolBtn("Track off", "Turn track changes off") {
                         onPackageOp(PackageOp.WordReview(false)) }
-                    ToolBtn("Comment", "Insert comment at cursor") {
-                        EditBus.uno(".uno:InsertAnnotation"); onClosePanel() }
+                    ToolBtn("Comment", "Add comment") { commentOpen = true }
                     ToolBtn("Accept", "Accept tracked change at cursor") {
                         EditBus.uno(".uno:AcceptTrackedChange") }
                     ToolBtn("Reject", "Reject tracked change at cursor") {
                         EditBus.uno(".uno:RejectTrackedChange") }
+                    ToolBtn("Insert TOC", "Insert table of contents") {
+                        tocOpen = true }
                     ToolBtn("Update TOC", "Update table of contents") {
                         EditBus.uno(".uno:UpdateAllIndexes") }
                 }
@@ -963,8 +975,8 @@ class OfficeActivity : ComponentActivity() {
                         EditBus.uno(".uno:InsertFootnote"); onClosePanel() }
                     ToolBtn("Endnote", "Insert endnote") {
                         EditBus.uno(".uno:InsertEndnote") }
-                    ToolBtn("Equation", "Insert equation") {
-                        EditBus.uno(".uno:InsertObjectStarMath"); onClosePanel() }
+                    ToolBtn("Equation", "Insert or edit equation") {
+                        equationOpen = true }
                 }
             }
             if (ext == "xlsx") {
@@ -985,6 +997,15 @@ class OfficeActivity : ComponentActivity() {
                     ToolBtn("Delete pivot", "Delete selected pivot table") {
                         confirmDeletePivot = true }
                 }
+                PanelRow("Pivot") {
+                    ToolBtn("Create pivot", "Create pivot table") {
+                        pivotOpen = true }
+                    ToolBtn("Goal seek", "Goal seek") { goalSeekOpen = true }
+                    ToolBtn("Slicer filter", "Slicer filter workaround") {
+                        slicerOpen = true }
+                    ToolBtn("Comment", "Add cell comment") {
+                        commentOpen = true }
+                }
             }
             if (ext == "pptx") {
                 var selectedAnimation by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("fade") }
@@ -998,6 +1019,8 @@ class OfficeActivity : ComponentActivity() {
                 PanelRow("Play") {
                     ToolBtn("Play animation", "Play selected slide animation") {
                         onPlayAnimation(selectedAnimation) }
+                    ToolBtn("Comment", "Add slide comment") {
+                        commentOpen = true }
                 }
             }
             if (ext == "docx") {
@@ -1082,6 +1105,8 @@ class OfficeActivity : ComponentActivity() {
                     }
                     ToolBtn("Image", "Insert image") { onInsertImage() }
                     ToolBtn("Table", "Insert table") { tableOpen = true }
+                    ToolBtn("Chart edit", "Edit chart title and data") {
+                        chartOpen = true }
                     ToolBtn("Words", "Word count") { onWordCount() }
                 }
                 PanelRow("Find") {
@@ -1298,6 +1323,8 @@ class OfficeActivity : ComponentActivity() {
                     ToolBtn("Chart", "Insert chart") {
                         EditBus.uno(".uno:DrawChart")
                     }
+                    ToolBtn("Chart edit", "Edit chart title and data") {
+                        chartOpen = true }
                     ToolBtn("Named ranges", "Named ranges in this workbook") {
                         namesOpen = true
                     }
@@ -1344,6 +1371,8 @@ class OfficeActivity : ComponentActivity() {
                     ToolBtn("Chart", "Insert chart") {
                         EditBus.uno(".uno:DrawChart")
                     }
+                    ToolBtn("Chart edit", "Edit chart title and data") {
+                        chartOpen = true }
                     ToolBtn("Find / Replace", "Find and replace") { findOpen = true }
                 }
                 PanelRow("Show") {
@@ -1368,6 +1397,8 @@ class OfficeActivity : ComponentActivity() {
                     ToolBtn("Layout", "Change slide layout") { layoutOpen = true }
                     ToolBtn("Transition", "Slide transition") { transitionOpen = true }
                     ToolBtn("Shape", "Insert shape") { shapeOpen = true }
+                    ToolBtn("Shape handles", "Move and resize a shape") {
+                        shapeHandlesOpen = true }
                     ToolBtn("Background", "Slide background color") {
                         backgroundOpen = true
                     }
@@ -1537,7 +1568,7 @@ class OfficeActivity : ComponentActivity() {
                 EditBus.cellAddress.substringAfterLast('.').ifBlank { "A1" }) }
             val sheetName = remember { EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
             DialogueWindow("Create named range",
-                "Workbook name for a range on $sheetName. Saves and reloads to apply.",
+                "Workbook name for a range on $sheetName. Saves to apply; reopen to see it.",
                 onDismiss = { createNameOpen = false }) {
                 Spacer(Modifier.height(10.dp))
                 PanelTextField(name, "Name (letters, digits, _)") { name = it }
@@ -1569,7 +1600,7 @@ class OfficeActivity : ComponentActivity() {
             var fill by remember { mutableStateOf("FFC7CE") }
             val sheetName = remember { EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
             DialogueWindow("Conditional formatting",
-                "Highlight cells on $sheetName by value. Saves and reloads to apply.",
+                "Highlight cells on $sheetName by value. Saves to apply; reopen to see it.",
                 onDismiss = { conditionalOpen = false }) {
                 Spacer(Modifier.height(10.dp))
                 PanelTextField(range, "Range (for example B2:B100)") { range = it }
@@ -1671,7 +1702,7 @@ class OfficeActivity : ComponentActivity() {
         if (transitionOpen) {
             val targetSlide = remember { EditBus.partIndex }
             DialogueWindow("Slide transition",
-                "Transition into slide ${targetSlide + 1}. Saves and reloads to apply.",
+                "Transition into slide ${targetSlide + 1}. Saves to apply; reopen to see it.",
                 onDismiss = { transitionOpen = false }) {
                 Spacer(Modifier.height(10.dp))
                 Column(Modifier.heightIn(max = 300.dp)
@@ -1702,7 +1733,7 @@ class OfficeActivity : ComponentActivity() {
             var fill by remember { mutableStateOf("4F81BD") }
             val targetSlide = remember { EditBus.partIndex }
             DialogueWindow("Insert shape",
-                "Shape on slide ${targetSlide + 1}. Saves and reloads to apply.",
+                "Shape on slide ${targetSlide + 1}. Saves to apply; reopen to see it.",
                 onDismiss = { shapeOpen = false }) {
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.horizontalScroll(rememberScrollState()),
@@ -1734,7 +1765,7 @@ class OfficeActivity : ComponentActivity() {
         if (backgroundOpen) {
             val targetSlide = remember { EditBus.partIndex }
             DialogueWindow("Slide background",
-                "Background color for slide ${targetSlide + 1}. Saves and reloads to apply.",
+                "Background color for slide ${targetSlide + 1}. Saves to apply; reopen to see it.",
                 onDismiss = { backgroundOpen = false }) {
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.horizontalScroll(rememberScrollState()),
@@ -1752,6 +1783,550 @@ class OfficeActivity : ComponentActivity() {
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     DialogIconAction(GIcon.Close, "Close") { backgroundOpen = false }
+                }
+            }
+        }
+        // ---- Hard pack dialogs (v0.10.4) ----
+        // All apply as deferred package ops: save applies them to the
+        // file, no editor reload, reopen to see the result.
+        if (pivotOpen) {
+            val sheetName = remember {
+                EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
+            var range by remember { mutableStateOf("A1:C10") }
+            var rowField by remember { mutableStateOf("") }
+            var valueField by remember { mutableStateOf("") }
+            var agg by remember { mutableStateOf("sum") }
+            var dest by remember { mutableStateOf("F1") }
+            var headers by remember {
+                mutableStateOf(readTableHeaders(file, sheetName, "A1:C10")) }
+            DialogueWindow("Create pivot table",
+                "Real pivot table on $sheetName, computed when you save " +
+                    "(your edits this session are included). Reopen to see it.",
+                onDismiss = { pivotOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                PanelTextField(range, "Source range (header row first)") {
+                    range = it }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ToolBtn("Load headers", "Load headers from range") {
+                        headers = readTableHeaders(file, sheetName, range)
+                        if (headers.isNotEmpty()) {
+                            if (rowField.isBlank()) rowField = headers.first()
+                            if (valueField.isBlank())
+                                valueField = headers.last()
+                        }
+                    }
+                }
+                if (headers.isNotEmpty()) {
+                    Txt("Row field", 11, Dim, bold = true)
+                    Row(Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (h in headers) ToolBtn(h, "Row field $h",
+                            rowField == h) { rowField = h }
+                    }
+                    Txt("Value field", 11, Dim, bold = true)
+                    Row(Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (h in headers) ToolBtn(h, "Value field $h",
+                            valueField == h) { valueField = h }
+                    }
+                }
+                PanelTextField(rowField, "Row field (header name)") {
+                    rowField = it }
+                PanelTextField(valueField, "Value field (header name)") {
+                    valueField = it }
+                Row(Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for ((kind, label) in PIVOT_AGGREGATES)
+                        ToolBtn(label, "Aggregate $label", agg == kind) {
+                            agg = kind }
+                }
+                PanelTextField(dest, "Destination cell (same sheet)") {
+                    dest = it }
+                if (range.isNotBlank() && parseRangeRef(range) == null)
+                    Txt("Invalid source range.", 12, T.danger)
+                if (dest.isNotBlank() && parseCellRef(dest) == null)
+                    Txt("Invalid destination cell.", 12, T.danger)
+                if (rowField.isNotBlank() && rowField == valueField)
+                    Txt("Row and value fields must differ.", 12, T.danger)
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") {
+                        pivotOpen = false }
+                    DialogIconAction(GIcon.Check, "Create pivot",
+                        tint = T.accent, bold = true) {
+                        if (parseRangeRef(range) != null &&
+                            parseCellRef(dest) != null &&
+                            rowField.isNotBlank() && valueField.isNotBlank() &&
+                            rowField != valueField) {
+                            pivotOpen = false
+                            onPackageOp(PackageOp.PivotCreate(sheetName,
+                                range.trim(), rowField.trim(),
+                                valueField.trim(), agg,
+                                dest.trim().uppercase()))
+                        }
+                    }
+                }
+            }
+        }
+        if (goalSeekOpen) {
+            val sheetName = remember {
+                EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
+            var formulaCell by remember { mutableStateOf(
+                EditBus.cellAddress.substringAfterLast('.')
+                    .replace("$", "").ifBlank { "A1" }) }
+            var target by remember { mutableStateOf("0") }
+            var inputCell by remember { mutableStateOf("") }
+            DialogueWindow("Goal seek",
+                "Find the input cell value that makes the formula cell " +
+                    "reach the target. Solved when you save, from the " +
+                    "saved values including your edits.",
+                onDismiss = { goalSeekOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                PanelTextField(formulaCell, "Formula cell (for example E3)") {
+                    formulaCell = it }
+                PanelTextField(target, "Target value") { target = it }
+                PanelTextField(inputCell, "Input cell to change (for example E2)") {
+                    inputCell = it }
+                if (target.isNotBlank() &&
+                    target.trim().toDoubleOrNull()?.isFinite() != true)
+                    Txt("Target must be a number.", 12, T.danger)
+                if (formulaCell.isNotBlank() &&
+                    formulaCell.trim().equals(inputCell.trim(), true))
+                    Txt("Formula and input cells must differ.", 12, T.danger)
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") {
+                        goalSeekOpen = false }
+                    DialogIconAction(GIcon.Check, "Solve",
+                        tint = T.accent, bold = true) {
+                        val t = target.trim().toDoubleOrNull()
+                        if (t != null && t.isFinite() &&
+                            parseCellRef(formulaCell) != null &&
+                            parseCellRef(inputCell) != null &&
+                            !formulaCell.trim().equals(inputCell.trim(), true)) {
+                            goalSeekOpen = false
+                            onPackageOp(PackageOp.GoalSeek(sheetName,
+                                formulaCell.trim().uppercase(), t,
+                                inputCell.trim().uppercase()))
+                        }
+                    }
+                }
+            }
+        }
+        if (tocOpen) {
+            var levels by remember { mutableIntStateOf(3) }
+            DialogueWindow("Insert table of contents",
+                "Built from Heading 1-3 paragraphs, inserted at the " +
+                    "start. Page numbers fill in when the file is " +
+                    "opened in Word or LibreOffice. Saves to apply; " +
+                    "reopen to see it.",
+                onDismiss = { tocOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (n in 1..3) ToolBtn("Levels 1-$n",
+                        "TOC levels 1 to $n", levels == n) { levels = n }
+                }
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { tocOpen = false }
+                    DialogIconAction(GIcon.Check, "Insert TOC",
+                        tint = T.accent, bold = true) {
+                        tocOpen = false
+                        onPackageOp(PackageOp.WordToc(levels))
+                    }
+                }
+            }
+        }
+        if (slicerOpen) {
+            val sheetName = remember {
+                EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
+            var range by remember { mutableStateOf("A1:C10") }
+            var header by remember { mutableStateOf("") }
+            var value by remember { mutableStateOf("") }
+            var headers by remember {
+                mutableStateOf(readTableHeaders(file, sheetName, "A1:C10")) }
+            var values by remember { mutableStateOf<List<String>>(emptyList()) }
+            DialogueWindow("Slicer filter",
+                "Workaround: the engine drops real slicer boxes on " +
+                    "save, so this filters the rows like a slicer " +
+                    "(autoFilter + hidden rows). No floating box. " +
+                    "Saves to apply; reopen to see it.",
+                onDismiss = { slicerOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                PanelTextField(range, "Table range (header row first)") {
+                    range = it }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ToolBtn("Load headers", "Load headers from range") {
+                        headers = readTableHeaders(file, sheetName, range)
+                        if (header.isBlank() && headers.isNotEmpty())
+                            header = headers.first()
+                    }
+                    ToolBtn("Load values", "Load values for header") {
+                        values = distinctColumnValues(
+                            file, sheetName, range, header)
+                    }
+                }
+                if (headers.isNotEmpty()) Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (h in headers) ToolBtn(h, "Slicer column $h",
+                        header == h) { header = h; values = emptyList() }
+                }
+                PanelTextField(header, "Column header") { header = it }
+                if (values.isNotEmpty()) Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    for (v in values) ToolBtn(v, "Filter value $v",
+                        value == v) { value = v }
+                }
+                PanelTextField(value, "Show only rows where column equals") {
+                    value = it }
+                if (range.isNotBlank() && parseRangeRef(range) == null)
+                    Txt("Invalid range.", 12, T.danger)
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") {
+                        slicerOpen = false }
+                    DialogIconAction(GIcon.Close, "Clear filter") {
+                        if (parseRangeRef(range) != null &&
+                            header.isNotBlank()) {
+                            slicerOpen = false
+                            onPackageOp(PackageOp.SlicerFilter(sheetName,
+                                range.trim(), header.trim(), ""))
+                        }
+                    }
+                    DialogIconAction(GIcon.Check, "Apply filter",
+                        tint = T.accent, bold = true) {
+                        if (parseRangeRef(range) != null &&
+                            header.isNotBlank() && value.isNotBlank()) {
+                            slicerOpen = false
+                            onPackageOp(PackageOp.SlicerFilter(sheetName,
+                                range.trim(), header.trim(), value.trim()))
+                        }
+                    }
+                }
+            }
+        }
+        if (equationOpen) {
+            val existing = remember(file) { readEquations(file) }
+            var text by remember { mutableStateOf(
+                existing.firstOrNull() ?: "x^2 + (a+b)/2 = sqrt(y)") }
+            var replaceIndex by remember {
+                mutableIntStateOf(if (existing.isEmpty()) -1 else 0) }
+            val parseError = remember(text) {
+                try { equationToOmml(text); null }
+                catch (e: IllegalArgumentException) { e.message } }
+            DialogueWindow("Equation",
+                "Linear form: x^2, x_1, (a+b)/2, sqrt(x), frac(a,b), " +
+                    "alpha, pi. Saves as a Word equation; reopen to " +
+                    "see it. Editing replaces the chosen equation.",
+                onDismiss = { equationOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                if (existing.isNotEmpty()) {
+                    Txt("Existing equations in saved file", 11, Dim, bold = true)
+                    Column(Modifier.heightIn(max = 160.dp)
+                        .verticalScroll(rememberScrollState())) {
+                        existing.forEachIndexed { i, eq ->
+                            Row(Modifier.fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    text = eq; replaceIndex = i }
+                                .padding(vertical = 10.dp)
+                                .semantics { role = Role.Button
+                                    contentDescription = "Edit equation ${i + 1}" }) {
+                                Txt(eq, 14,
+                                    if (replaceIndex == i) T.accent else T.text,
+                                    maxLines = 1)
+                            }
+                            Hairline()
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        ToolBtn("New equation", "Insert a new equation instead",
+                            replaceIndex < 0) { replaceIndex = -1 }
+                    }
+                }
+                PanelTextField(text, "Equation") { text = it }
+                if (parseError != null)
+                    Txt(parseError, 12, T.danger)
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") {
+                        equationOpen = false }
+                    DialogIconAction(GIcon.Check,
+                        if (replaceIndex >= 0) "Replace" else "Insert",
+                        tint = T.accent, bold = true) {
+                        if (parseError == null && text.isNotBlank()) {
+                            equationOpen = false
+                            onPackageOp(PackageOp.WordEquation(
+                                text.trim(), replaceIndex))
+                        }
+                    }
+                }
+                Hairline()
+                Txt("Engine equation object (StarMath, at cursor):",
+                    12, T.text2)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ToolBtn("Engine equation", "Insert engine equation object") {
+                        equationOpen = false
+                        EditBus.uno(".uno:InsertObjectStarMath")
+                        onClosePanel()
+                    }
+                }
+            }
+        }
+        if (chartOpen) {
+            val charts = remember(file) { readCharts(file) }
+            var selectedPart by remember {
+                mutableStateOf(charts.firstOrNull()?.part ?: "") }
+            val selected = charts.firstOrNull { it.part == selectedPart }
+            var title by remember(selectedPart) {
+                mutableStateOf(selected?.title ?: "") }
+            var seriesName by remember(selectedPart) {
+                mutableStateOf(selected?.seriesName ?: "") }
+            var values by remember(selectedPart) { mutableStateOf(
+                selected?.values?.joinToString(", ") { trimNumber(it) }
+                    ?: "") }
+            val valueCount = values.split(",")
+                .count { it.trim().isNotEmpty() }
+            DialogueWindow("Edit chart",
+                if (charts.isEmpty())
+                    "No charts in the saved file. Insert a chart, save, " +
+                        "then edit it here."
+                else "Title, first series name and values. Values are " +
+                    "written to the cells the chart reads. Saves to " +
+                    "apply; reopen to see it.",
+                onDismiss = { chartOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                if (charts.size > 1) Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    charts.forEachIndexed { i, chart ->
+                        ToolBtn("Chart ${i + 1}",
+                            "Select chart ${i + 1}",
+                            selectedPart == chart.part) {
+                            selectedPart = chart.part }
+                    }
+                }
+                if (selected != null) {
+                    PanelTextField(title, "Chart title") { title = it }
+                    PanelTextField(seriesName, "Series name") {
+                        seriesName = it }
+                    PanelTextField(values,
+                        "Series values (${selected.values.size} numbers, comma separated)") {
+                        values = it }
+                    if (selected.values.isNotEmpty() && valueCount > 0 &&
+                        valueCount != selected.values.size)
+                        Txt("Chart reads ${selected.values.size} cells; " +
+                            "give exactly that many values, or clear the " +
+                            "field to keep data.", 12, T.danger)
+                    if (selected.seriesCount > 1)
+                        Txt("Only the first of ${selected.seriesCount} " +
+                            "series is edited here.", 12, T.text2)
+                }
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") {
+                        chartOpen = false }
+                    if (selected != null) DialogIconAction(GIcon.Check,
+                        "Apply", tint = T.accent, bold = true) {
+                        if (valueCount == 0 ||
+                            valueCount == selected.values.size) {
+                            chartOpen = false
+                            onPackageOp(PackageOp.ChartEdit(selected.part,
+                                title.trim(), seriesName.trim(),
+                                values.trim()))
+                        }
+                    }
+                }
+            }
+        }
+        if (shapeHandlesOpen) {
+            val targetSlide = remember { EditBus.partIndex }
+            val shapes = remember(file, targetSlide) {
+                readSlideShapes(file, targetSlide) }
+            val slideSize = remember(file) { readSlideSize(file) }
+            var selectedId by remember {
+                mutableIntStateOf(shapes.firstOrNull()?.id ?: -1) }
+            val selected = shapes.firstOrNull { it.id == selectedId }
+            var x by remember(selectedId) {
+                mutableLongStateOf(selected?.x ?: 914400L) }
+            var y by remember(selectedId) {
+                mutableLongStateOf(selected?.y ?: 914400L) }
+            var cx by remember(selectedId) {
+                mutableLongStateOf(selected?.cx ?: 2743200L) }
+            var cy by remember(selectedId) {
+                mutableLongStateOf(selected?.cy ?: 1371600L) }
+            var rot by remember(selectedId) {
+                mutableIntStateOf(selected?.rotDeg ?: 0) }
+            DialogueWindow("Shape handles",
+                if (shapes.isEmpty())
+                    "No shapes in the saved slide. Insert a shape, save, " +
+                        "then move it here."
+                else "Drag the shape to move it, drag its corner to " +
+                    "resize. Saves to apply; reopen to see it.",
+                onDismiss = { shapeHandlesOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                if (shapes.isNotEmpty()) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (shape in shapes) ToolBtn(
+                            shape.name.take(18),
+                            "Select shape ${shape.name}",
+                            selectedId == shape.id) {
+                            selectedId = shape.id }
+                    }
+                    val density = androidx.compose.ui.platform
+                        .LocalDensity.current
+                    BoxWithConstraints(Modifier.fillMaxWidth()
+                        .aspectRatio(slideSize.first.toFloat() /
+                            slideSize.second.toFloat())
+                        .background(T.s1).border(1.dp, T.outlineStrong)) {
+                        val canvasW = with(density) { maxWidth.toPx() }
+                        val canvasH = with(density) { maxHeight.toPx() }
+                        val shapeW = (cx.toFloat() / slideSize.first *
+                            maxWidth.value).dp
+                        val shapeH = (cy.toFloat() / slideSize.second *
+                            maxHeight.value).dp
+                        Box(Modifier.offset {
+                                IntOffset(
+                                    (x.toFloat() / slideSize.first *
+                                        canvasW).toInt(),
+                                    (y.toFloat() / slideSize.second *
+                                        canvasH).toInt())
+                            }
+                            .size(shapeW, shapeH)
+                            .background(T.accent.copy(alpha = 0.35f))
+                            .border(2.dp, T.accent)
+                            .pointerInput(selectedId) {
+                                detectDragGestures { change, drag ->
+                                    change.consume()
+                                    x = (x + (drag.x / canvasW *
+                                        slideSize.first).toLong())
+                                        .coerceIn(-slideSize.first / 2,
+                                            slideSize.first)
+                                    y = (y + (drag.y / canvasH *
+                                        slideSize.second).toLong())
+                                        .coerceIn(-slideSize.second / 2,
+                                            slideSize.second)
+                                }
+                            }
+                            .semantics {
+                                contentDescription = "Drag to move shape" })
+                        Box(Modifier.offset {
+                                IntOffset(
+                                    ((x + cx).toFloat() / slideSize.first *
+                                        canvasW).toInt() - 24,
+                                    ((y + cy).toFloat() / slideSize.second *
+                                        canvasH).toInt() - 24)
+                            }
+                            .size(48.dp)
+                            .pointerInput(selectedId) {
+                                detectDragGestures { change, drag ->
+                                    change.consume()
+                                    cx = (cx + (drag.x / canvasW *
+                                        slideSize.first).toLong())
+                                        .coerceIn(91440L, slideSize.first)
+                                    cy = (cy + (drag.y / canvasH *
+                                        slideSize.second).toLong())
+                                        .coerceIn(91440L, slideSize.second)
+                                }
+                            }
+                            .semantics {
+                                contentDescription = "Drag to resize shape" },
+                            contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(16.dp)
+                                .background(T.accent)
+                                .border(1.dp, T.onAccent))
+                        }
+                    }
+                    fun cm(emu: Long) =
+                        String.format("%.1f", emu / 360000.0)
+                    Txt("X ${cm(x)} cm, Y ${cm(y)} cm, " +
+                        "W ${cm(cx)} cm, H ${cm(cy)} cm, rot $rot deg",
+                        12, T.text2)
+                    Row(Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        ToolBtn("Left", "Nudge left") { x -= 180000 }
+                        ToolBtn("Right", "Nudge right") { x += 180000 }
+                        ToolBtn("Up", "Nudge up") { y -= 180000 }
+                        ToolBtn("Down", "Nudge down") { y += 180000 }
+                        ToolBtn("Wider", "Wider") { cx += 180000 }
+                        ToolBtn("Narrower", "Narrower") {
+                            cx = (cx - 180000).coerceAtLeast(91440L) }
+                        ToolBtn("Taller", "Taller") { cy += 180000 }
+                        ToolBtn("Shorter", "Shorter") {
+                            cy = (cy - 180000).coerceAtLeast(91440L) }
+                        ToolBtn("Rotate", "Rotate 15 degrees") {
+                            rot = (rot + 15) % 360 }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") {
+                        shapeHandlesOpen = false }
+                    if (selected != null) DialogIconAction(GIcon.Check,
+                        "Apply", tint = T.accent, bold = true) {
+                        shapeHandlesOpen = false
+                        onPackageOp(PackageOp.SlideShapeTransform(
+                            targetSlide, selected.id, x, y, cx, cy, rot))
+                    }
+                }
+            }
+        }
+        if (commentOpen) {
+            val sheetName = remember {
+                EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" } }
+            val targetSlide = remember { EditBus.partIndex }
+            var author by remember { mutableStateOf("GryShelf") }
+            var anchor by remember { mutableStateOf("") }
+            var cell by remember { mutableStateOf(
+                EditBus.cellAddress.substringAfterLast('.')
+                    .replace("$", "").ifBlank { "A1" }) }
+            var text by remember { mutableStateOf("") }
+            DialogueWindow("Add comment",
+                when (ext) {
+                    "docx" -> "Anchored to the paragraph containing " +
+                        "the anchor text, or the last paragraph. " +
+                        "Saves to apply; reopen to see it."
+                    "xlsx" -> "Cell note on $sheetName. Saves to " +
+                        "apply; reopen to see it."
+                    else -> "Slide comment. Saves to apply; reopen " +
+                        "to see it."
+                },
+                onDismiss = { commentOpen = false }) {
+                Spacer(Modifier.height(10.dp))
+                PanelTextField(author, "Author") { author = it }
+                if (ext == "docx") PanelTextField(anchor,
+                    "Anchor text (optional)") { anchor = it }
+                if (ext == "xlsx") PanelTextField(cell, "Cell") {
+                    cell = it }
+                PanelTextField(text, "Comment") { text = it }
+                if (ext == "xlsx" && cell.isNotBlank() &&
+                    parseCellRef(cell) == null)
+                    Txt("Invalid cell.", 12, T.danger)
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") {
+                        commentOpen = false }
+                    DialogIconAction(GIcon.Check, "Add comment",
+                        tint = T.accent, bold = true) {
+                        if (text.isNotBlank() &&
+                            (ext != "xlsx" || parseCellRef(cell) != null)) {
+                            commentOpen = false
+                            onPackageOp(when (ext) {
+                                "docx" -> PackageOp.WordComment(
+                                    anchor.trim(), text.trim(),
+                                    author.trim())
+                                "xlsx" -> PackageOp.SheetComment(
+                                    sheetName, cell.trim().uppercase(),
+                                    text.trim(), author.trim())
+                                else -> PackageOp.SlideComment(
+                                    targetSlide, text.trim(),
+                                    author.trim())
+                            })
+                        }
+                    }
                 }
             }
         }

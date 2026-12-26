@@ -29,6 +29,90 @@ fun validateXml(file: File) {
     }
 }
 
+fun writePackage(file: File, parts: Map<String, String>) {
+    java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+        for ((name, text) in parts) {
+            zip.putNextEntry(java.util.zip.ZipEntry(name))
+            zip.write(text.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+    }
+}
+
+fun readParts(file: File): LinkedHashMap<String, String> {
+    val out = LinkedHashMap<String, String>()
+    ZipFile(file).use { zip ->
+        val entries = zip.entries()
+        while (entries.hasMoreElements()) {
+            val e = entries.nextElement()
+            if (!e.isDirectory) out[e.name] =
+                zip.getInputStream(e).use { it.readBytes().toString(Charsets.UTF_8) }
+        }
+    }
+    return out
+}
+
+fun partNames(file: File): List<String> =
+    ZipFile(file).use { zip -> zip.entries().toList().map { it.name } }
+
+/** Small workbook: Region/Product/Amount table + goal-seek cells + chart. */
+fun freshDataWorkbook(file: File) {
+    fun s(ref: String, text: String) =
+        "<c r=\"$ref\" t=\"inlineStr\"><is><t>$text</t></is></c>"
+    fun n(ref: String, v: Int) = "<c r=\"$ref\"><v>$v</v></c>"
+    val sheet = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+        """<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" """ +
+        """xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""" +
+        """<sheetViews><sheetView workbookViewId="0"/></sheetViews>""" +
+        """<sheetFormatPr defaultRowHeight="15"/><sheetData>""" +
+        "<row r=\"1\">" + s("A1", "Region") + s("B1", "Product") +
+            s("C1", "Amount") + s("E1", "Input") + "</row>" +
+        "<row r=\"2\">" + s("A2", "North") + s("B2", "Apples") + n("C2", 10) +
+            n("E2", 2) + "</row>" +
+        "<row r=\"3\">" + s("A3", "South") + s("B3", "Apples") + n("C3", 20) +
+            "<c r=\"E3\"><f>E2*3+1</f><v>7</v></c></row>" +
+        "<row r=\"4\">" + s("A4", "North") + s("B4", "Pears") + n("C4", 5) + "</row>" +
+        "<row r=\"5\">" + s("A5", "South") + s("B5", "Pears") + n("C5", 7) + "</row>" +
+        "</sheetData></worksheet>"
+    val chart = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+        """<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" """ +
+        """xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">""" +
+        """<c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>""" +
+        """<a:p><a:r><a:t>Old title</a:t></a:r></a:p></c:rich></c:tx>""" +
+        """<c:layout/><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>""" +
+        """<c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/>""" +
+        """<c:tx><c:strRef><c:f>Sheet1!${'$'}C${'$'}1</c:f><c:strCache>""" +
+        """<c:ptCount val="1"/><c:pt idx="0"><c:v>Amount</c:v></c:pt>""" +
+        """</c:strCache></c:strRef></c:tx>""" +
+        """<c:val><c:numRef><c:f>Sheet1!${'$'}C${'$'}2:${'$'}C${'$'}5</c:f>""" +
+        """<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="4"/>""" +
+        """<c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt>""" +
+        """<c:pt idx="2"><c:v>5</c:v></c:pt><c:pt idx="3"><c:v>7</c:v></c:pt>""" +
+        """</c:numCache></c:numRef></c:val></c:ser></c:barChart></c:plotArea>""" +
+        """</c:chart></c:chartSpace>"""
+    writePackage(file, mapOf(
+        "[Content_Types].xml" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+            """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""" +
+            """<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>""" +
+            """<Default Extension="xml" ContentType="application/xml"/>""" +
+            """<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>""" +
+            """<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>""" +
+            """<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>""",
+        "_rels/.rels" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+            """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""" +
+            """<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""",
+        "xl/workbook.xml" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+            """<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" """ +
+            """xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""" +
+            """<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>""",
+        "xl/_rels/workbook.xml.rels" to """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+            """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""" +
+            """<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>""",
+        "xl/worksheets/sheet1.xml" to sheet,
+        "xl/charts/chart1.xml" to chart,
+    ))
+}
+
 fun main(args: Array<String>) {
     val stressDir = File(args.getOrNull(0) ?: "fixtures/stress")
     val outDir = File(args.getOrNull(1) ?: "/tmp/gryshelf-package-ops").apply { mkdirs() }
@@ -192,6 +276,183 @@ fun main(args: Array<String>) {
         packageOpKey(PackageOp.WordReview(false)), "track key replaces")
     check(packageOpKey(PackageOp.SlideAnimation(0, "fly")) ==
         packageOpKey(PackageOp.SlideAnimation(0, "fade")), "anim key replaces")
+
+    // ---- Hard pack (v0.10.4) on crafted fixtures ----
+    val data = File(outDir, "hard-data.xlsx"); freshDataWorkbook(data)
+    check(readTableHeaders(data, "Sheet1", "A1:C5") ==
+        listOf("Region", "Product", "Amount"), "table headers read")
+    check(distinctColumnValues(data, "Sheet1", "A1:C5", "Region") ==
+        listOf("North", "South"), "distinct slicer values")
+
+    // Pivot create: real cache/table parts + cached summary, idempotent.
+    val pivotOp = PackageOp.PivotCreate("Sheet1", "A1:C5",
+        "Region", "Amount", "sum", "G1")
+    applyPackageOp(data, pivotOp); applyPackageOp(data, pivotOp)
+    validateXml(data)
+    val pivotParts = partNames(data).filter { it.contains("pivot") }
+    check(pivotParts.count { it.endsWith(".xml") } == 3,
+        "pivot parts written: $pivotParts")
+    check(partText(data, "xl/workbook.xml").contains("<pivotCaches>"),
+        "workbook pivotCaches entry")
+    val pivotSheet = partText(data, "xl/worksheets/sheet1.xml")
+    check(pivotSheet.contains("North") && pivotSheet.contains("<v>15</v>"),
+        "pivot summary North=15")
+    check(pivotSheet.contains("<v>27</v>") && pivotSheet.contains("<v>42</v>"),
+        "pivot summary South=27 grand=42")
+    check(Regex("GryShelfPivot").findAll(
+        partText(data, pivotParts.first { it.contains("pivotTables") }))
+        .count() == 1, "pivot single on re-apply")
+    val badPivot = try {
+        applyPackageOp(data, PackageOp.PivotCreate("Sheet1", "A1:C5",
+            "Nope", "Amount", "sum", "G1")); false
+    } catch (t: Throwable) { t.message!!.contains("not a header") }
+    check(badPivot, "pivot rejects unknown field")
+
+    // Goal seek: E3 = E2*3+1, target 16 -> E2 = 5. Idempotent.
+    val gs = File(outDir, "hard-goalseek.xlsx"); freshDataWorkbook(gs)
+    val gsOp = PackageOp.GoalSeek("Sheet1", "E3", 16.0, "E2")
+    applyPackageOp(gs, gsOp); applyPackageOp(gs, gsOp)
+    validateXml(gs)
+    check(partText(gs, "xl/worksheets/sheet1.xml")
+        .contains("<c r=\"E2\"><v>5</v></c>"), "goal seek wrote E2=5")
+    check(partText(gs, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""),
+        "goal seek fullCalcOnLoad")
+
+    // Slicer workaround: filter North hides South rows; clear restores.
+    val sl = File(outDir, "hard-slicer.xlsx"); freshDataWorkbook(sl)
+    val slOp = PackageOp.SlicerFilter("Sheet1", "A1:C5", "Region", "North")
+    applyPackageOp(sl, slOp); applyPackageOp(sl, slOp)
+    validateXml(sl)
+    var slSheet = partText(sl, "xl/worksheets/sheet1.xml")
+    check(slSheet.contains("<autoFilter ref=\"A1:C5\">") &&
+        slSheet.contains("<filter val=\"North\"/>"), "slicer autoFilter criteria")
+    check(Regex("hidden=\"1\"").findAll(slSheet).count() == 2,
+        "slicer hides 2 South rows")
+    applyPackageOp(sl, PackageOp.SlicerFilter("Sheet1", "A1:C5", "Region", ""))
+    slSheet = partText(sl, "xl/worksheets/sheet1.xml")
+    check(!slSheet.contains("<autoFilter") &&
+        !slSheet.contains("hidden=\"1\""), "slicer clear restores rows")
+
+    // Chart edit: title, series name cell, value cells + cache.
+    val ch = File(outDir, "hard-chart.xlsx"); freshDataWorkbook(ch)
+    val chOp = PackageOp.ChartEdit("xl/charts/chart1.xml",
+        "Revenue by region", "Revenue", "11, 21, 6, 8")
+    applyPackageOp(ch, chOp); applyPackageOp(ch, chOp)
+    validateXml(ch)
+    val chartInfo = readCharts(ch).single()
+    check(chartInfo.title == "Revenue by region" &&
+        chartInfo.seriesName == "Revenue", "chart title/series edited")
+    check(chartInfo.values == listOf(11.0, 21.0, 6.0, 8.0),
+        "chart cache values edited")
+    val chSheet = partText(ch, "xl/worksheets/sheet1.xml")
+    check(chSheet.contains("Revenue") && chSheet.contains("<v>11</v>") &&
+        chSheet.contains("<v>21</v>"), "chart source cells edited")
+
+    // Excel comment: comments part + VML + legacyDrawing, idempotent.
+    val cm = File(outDir, "hard-comment.xlsx"); freshDataWorkbook(cm)
+    val cmOp = PackageOp.SheetComment("Sheet1", "B2",
+        "Check this figure", "GryShelf")
+    applyPackageOp(cm, cmOp); applyPackageOp(cm, cmOp)
+    validateXml(cm)
+    check(partNames(cm).any { it.startsWith("xl/comments") },
+        "sheet comment part")
+    check(partNames(cm).any { it.endsWith(".vml") }, "sheet comment VML")
+    check(partText(cm, "xl/worksheets/sheet1.xml")
+        .contains("<legacyDrawing"), "sheet legacyDrawing")
+    check(Regex("<comment ").findAll(
+        partText(cm, partNames(cm).first { it.startsWith("xl/comments") }))
+        .count() == 1, "sheet comment single on re-apply")
+
+    // Word: TOC + equation + comment on a crafted document.
+    val docFile = File(outDir, "hard-word.docx")
+    docFile.writeBytes(blankDocx())
+    val docParts = readParts(docFile)
+    docParts["word/document.xml"] =
+        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+        """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>""" +
+        """<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Chapter One</w:t></w:r></w:p>""" +
+        """<w:p><w:r><w:t>Body text about apples.</w:t></w:r></w:p>""" +
+        """<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Section A</w:t></w:r></w:p>""" +
+        """<w:p><w:r><w:t>More body.</w:t></w:r></w:p>""" +
+        """<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"""
+    writePackage(docFile, docParts)
+    val tocOp = PackageOp.WordToc(3)
+    applyPackageOp(docFile, tocOp); applyPackageOp(docFile, tocOp)
+    validateXml(docFile)
+    var docXml = partText(docFile, "word/document.xml")
+    check(docXml.contains("TOC \\o"), "TOC field instruction")
+    check(docXml.contains("Chapter One") && docXml.contains("Section A"),
+        "TOC cached entries")
+    check(Regex("GryShelfTOC\"").findAll(docXml).count() == 1,
+        "TOC single on re-apply")
+    check(partText(docFile, "word/settings.xml").contains("updateFields"),
+        "TOC updateFields setting")
+    check(partText(docFile, "word/styles.xml").contains("TOC1"),
+        "TOC styles added")
+
+    val eqOp = PackageOp.WordEquation("E = m*c^2 + sqrt(x)/2")
+    applyPackageOp(docFile, eqOp)
+    docXml = partText(docFile, "word/document.xml")
+    check(docXml.contains("<m:oMath>") && docXml.contains("<m:sSup>"),
+        "equation OMML inserted")
+    check(readEquations(docFile).any { it.contains("E") },
+        "equation read back: ${readEquations(docFile)}")
+    applyPackageOp(docFile, PackageOp.WordEquation("y = x^3", 0))
+    applyPackageOp(docFile, PackageOp.WordEquation("y = x^3", 0))
+    docXml = partText(docFile, "word/document.xml")
+    check(Regex("<m:oMath>").findAll(docXml).count() == 1,
+        "equation edit replaces, single")
+    check(docXml.indexOf("<m:oMathPara>") < docXml.indexOf("<w:sectPr>"),
+        "equation before final sectPr")
+
+    val wcOp = PackageOp.WordComment("apples", "Verify this claim", "GryShelf")
+    applyPackageOp(docFile, wcOp); applyPackageOp(docFile, wcOp)
+    validateXml(docFile)
+    check(partText(docFile, "word/comments.xml")
+        .contains("Verify this claim"), "word comment part")
+    docXml = partText(docFile, "word/document.xml")
+    check(Regex("commentRangeStart").findAll(docXml).count() == 1,
+        "word comment anchored once")
+
+    // PowerPoint: shape handles transform + slide comment.
+    val pptFile = File(outDir, "hard-ppt.pptx")
+    pptFile.writeBytes(blankPptx())
+    val shapeId = readSlideShapes(pptFile, 0).first().id
+    val xform = PackageOp.SlideShapeTransform(0, shapeId,
+        1828800, 914400, 4572000, 2286000, 15)
+    applyPackageOp(pptFile, xform); applyPackageOp(pptFile, xform)
+    validateXml(pptFile)
+    val moved = readSlideShapes(pptFile, 0).first { it.id == shapeId }
+    check(moved.x == 1828800L && moved.cx == 4572000L && moved.rotDeg == 15,
+        "shape transform applied: $moved")
+    val pcOp = PackageOp.SlideComment(0, "Tighten this slide", "GryShelf")
+    applyPackageOp(pptFile, pcOp); applyPackageOp(pptFile, pcOp)
+    validateXml(pptFile)
+    check(partNames(pptFile).any { it == "ppt/commentAuthors.xml" },
+        "slide comment authors part")
+    check(partNames(pptFile).any { it.startsWith("ppt/comments/") },
+        "slide comments part")
+    check(Regex("<p:cm ").findAll(partText(pptFile,
+        partNames(pptFile).first { it.startsWith("ppt/comments/") }))
+        .count() == 1, "slide comment single on re-apply")
+
+    // Hard pack on heavy stress fixtures.
+    val stressPivot = File(outDir, "stress-pivot.xlsx")
+    File(stressDir, "stress.xlsx").copyTo(stressPivot, overwrite = true)
+    val tp = System.nanoTime()
+    applyPackageOp(stressPivot, PackageOp.PivotCreate("Grades",
+        "A2:H1002", "Passed", "Score", "average", "J2"))
+    val pivotMs = (System.nanoTime() - tp) / 1_000_000
+    validateXml(stressPivot)
+    check(partNames(stressPivot).any { it.contains("pivotTables") },
+        "stress pivot parts")
+    println("stress pivot 1000 rows ${pivotMs}ms size=${stressPivot.length()}")
+    val stressToc = File(outDir, "stress-toc.docx")
+    File(stressDir, "stress.docx").copyTo(stressToc, overwrite = true)
+    applyPackageOp(stressToc, PackageOp.WordToc(2))
+    validateXml(stressToc)
+    check(partText(stressToc, "word/document.xml").contains("TOC \\o"),
+        "stress TOC field")
 
     println("ALL PACKAGE OPS TESTS PASS")
 }
