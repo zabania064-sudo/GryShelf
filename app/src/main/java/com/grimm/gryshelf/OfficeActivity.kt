@@ -45,6 +45,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -99,6 +102,14 @@ class OfficeActivity : ComponentActivity() {
                 var imeFocused by remember { mutableStateOf(false) }
                 var formatOpen by remember { mutableStateOf(false) }
                 var present by remember { mutableStateOf(false) }
+                var animationKind by remember { mutableStateOf("none") }
+                var animationTick by remember { mutableIntStateOf(0) }
+                val animationProgress = remember(animationTick, EditBus.partIndex, present, animationKind) {
+                    Animatable(if (present && animationKind != "none") 0f else 1f)
+                }
+                LaunchedEffect(animationProgress) {
+                    if (present && animationKind != "none") animationProgress.animateTo(1f, tween(700))
+                }
                 var pendingExport by remember { mutableStateOf<Pair<File, String>?>(null) }
                 var reloadTick by remember { mutableIntStateOf(0) }
                 var restorePart by remember { mutableIntStateOf(-1) }
@@ -357,12 +368,12 @@ class OfficeActivity : ComponentActivity() {
                     val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                     imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
                 }
-                LaunchedEffect(EditBus.editing, EditBus.tapTick, EditBus.docReady, docInput, EditBus.cellEditActive) {
+                LaunchedEffect(EditBus.editing, EditBus.tapTick, EditBus.docReady, docInput, EditBus.cellEditActive, formatOpen) {
                     // Sheets: keyboard belongs to the cell edit surface
                     // only. Never steal focus back to the document input
                     // (that reroutes typing into engine in-cell edit),
                     // least of all right after a cell edit ends.
-                    if (ext != "xlsx" && EditBus.editing && EditBus.docReady && !EditBus.cellEditActive) {
+                    if (ext != "xlsx" && EditBus.editing && EditBus.docReady && !EditBus.cellEditActive && !formatOpen) {
                         repeat(12) {
                             // Cell-edit mode owns the keyboard; never steal
                             // focus back to the document input mid-edit.
@@ -391,6 +402,12 @@ class OfficeActivity : ComponentActivity() {
                 // nothing can be typed into a stale seed.
                 LaunchedEffect(EditBus.cellEditPendingSync) {
                     if (EditBus.cellEditPendingSync) {
+                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                        imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+                    }
+                }
+                LaunchedEffect(formatOpen) {
+                    if (formatOpen) {
                         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                         imm.hideSoftInputFromWindow(window.decorView.windowToken, 0)
                     }
@@ -445,13 +462,13 @@ class OfficeActivity : ComponentActivity() {
                             onToggleFormat = { formatOpen = !formatOpen },
                             onKeyboard = {
                                 when {
-                                    EditBus.cellEditActive -> Unit
+                                    EditBus.cellEditActive -> EditBus.refocusCellEdit()
                                     ext == "xlsx" -> EditBus.beginCellEdit()
                                     else -> requestIme()
                                 }
                             },
                             onSave = { doSave(false) },
-                            onDone = { docInput?.flushComposing("done"); chromeVisible = true; chromeTick++ },
+                            onDone = { docInput?.flushComposing("done"); formatOpen = false; chromeVisible = true; chromeTick++ },
                             onCopy = {
                                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 if (EditBus.cellEditActive) {
@@ -501,16 +518,34 @@ class OfficeActivity : ComponentActivity() {
                             onPresent = {
                                 requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                 EditBus.cancelCellEdit()
+                                animationKind = "none"
                                 EditBus.editing = false; formatOpen = false
                                 chromeVisible = false; present = true
                             },
                             onWordCount = { EditBus.wordCount { wordCountText = it } },
-                            onPackageOp = { op -> doSave(false, op) })
+                            onPackageOp = { op -> doSave(false, op) },
+                            onClosePanel = { formatOpen = false; EditBus.refocusCellEdit() },
+                            onPlayAnimation = { kind ->
+                                if (!EditBus.docReady || EditBus.saving || EditBus.packageBusy) {
+                                    msg = "Wait for the slide to finish saving, then play."
+                                } else {
+                                    animationKind = kind; animationTick++
+                                    requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                    EditBus.cancelCellEdit(); EditBus.editing = false
+                                    formatOpen = false; chromeVisible = false; present = true
+                                }
+                            })
                         if (ext == "xlsx") FormulaBar()
                     }
                     if ((msg.isNotBlank() || EditBus.status.isNotBlank()) && (chromeVisible || EditBus.editing))
                         Txt(msg.ifBlank { EditBus.status }, 12, T.text2)
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                    Box(Modifier.weight(1f).fillMaxWidth().graphicsLayer {
+                        val pr = if (present) animationProgress.value else 1f
+                        alpha = if (animationKind == "fade") pr else 1f
+                        translationX = if (animationKind == "fly" || animationKind == "wipe") (1f - pr) * size.width * 0.6f else 0f
+                        val sc = if (animationKind == "zoom") 0.6f + 0.4f * pr else 1f
+                        scaleX = sc; scaleY = sc
+                    }) {
                     if (EditBus.composingText.isNotBlank()) Box(Modifier.align(androidx.compose.ui.Alignment.TopStart).zIndex(2f).padding(8.dp).background(T.s1).padding(horizontal = 8.dp, vertical = 4.dp)) {
                         Txt(EditBus.composingText + "▏", 16, Paper, bold = true)
                     }
@@ -592,6 +627,19 @@ class OfficeActivity : ComponentActivity() {
                     contentAlignment = androidx.compose.ui.Alignment.Center) {
                     Box(Modifier.width(36.dp).height(4.dp)
                         .background(T.s4, androidx.compose.foundation.shape.RoundedCornerShape(999.dp)))
+                }
+                if (editable && !EditBus.editing && !present && EditBus.docReady && !EditBus.saving && !EditBus.packageBusy) Box(
+                    Modifier.align(androidx.compose.ui.Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 116.dp)
+                        .background(T.accent, RoundedCornerShape(999.dp))
+                        .clickable {
+                            EditBus.editing = true; formatOpen = false; chromeVisible = true; chromeTick++
+                            msg = if (ext == "xlsx") "Tap a cell, double-tap to edit it. Aa opens tools."
+                                  else "Editing. Aa opens tools."
+                        }
+                        .semantics { role = Role.Button; contentDescription = "Edit document" }
+                        .padding(horizontal = 18.dp, vertical = 12.dp)) {
+                    Txt(if (ext == "xlsx") "Edit sheet" else "Edit", 15, T.onAccent, bold = true)
                 }
                 if (present) Box(Modifier.fillMaxSize().pointerInput(Unit) {
                     // Present swipe: tap halves alone made horizontal
@@ -823,7 +871,9 @@ class OfficeActivity : ComponentActivity() {
                             onInsertImage: () -> Unit = {},
                             onPresent: () -> Unit = {},
                             onWordCount: () -> Unit,
-                            onPackageOp: (PackageOp) -> Unit = {}) {
+                            onPackageOp: (PackageOp) -> Unit = {},
+                            onClosePanel: () -> Unit = {},
+                            onPlayAnimation: (String) -> Unit = {}) {
         val st = EditBus.states
         // Sheet dialog targets captured at open: name, engine index,
         // visible index. Hidden sheets shift engine vs visible, and
@@ -841,8 +891,72 @@ class OfficeActivity : ComponentActivity() {
         var transitionOpen by remember { mutableStateOf(false) }
         var shapeOpen by remember { mutableStateOf(false) }
         var backgroundOpen by remember { mutableStateOf(false) }
-        Column(Modifier.fillMaxWidth().heightIn(max = 264.dp)
+        var confirmDeletePivot by remember { mutableStateOf(false) }
+        Column(Modifier.fillMaxWidth().heightIn(max = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.42f).dp)
             .verticalScroll(rememberScrollState())) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Txt("Tools - scroll for more", 12, Dim, bold = true, modifier = Modifier.weight(1f))
+                ToolBtn("Close tools", "Close tools panel") { onClosePanel() }
+            }
+            if (ext == "docx") {
+                PanelRow("Review") {
+                    ToolBtn("Track on", "Turn track changes on") {
+                        onPackageOp(PackageOp.WordReview(true)) }
+                    ToolBtn("Track off", "Turn track changes off") {
+                        onPackageOp(PackageOp.WordReview(false)) }
+                    ToolBtn("Comment", "Insert comment at cursor") {
+                        EditBus.uno(".uno:InsertAnnotation"); onClosePanel() }
+                    ToolBtn("Accept", "Accept tracked change at cursor") {
+                        EditBus.uno(".uno:AcceptTrackedChange") }
+                    ToolBtn("Reject", "Reject tracked change at cursor") {
+                        EditBus.uno(".uno:RejectTrackedChange") }
+                    ToolBtn("Update TOC", "Update table of contents") {
+                        EditBus.uno(".uno:UpdateAllIndexes") }
+                }
+                PanelRow("Section") {
+                    for (n in 1..3) ToolBtn("$n col", "Section $n columns") {
+                        onPackageOp(PackageOp.WordColumns(n)) }
+                    ToolBtn("Footnote", "Insert footnote") {
+                        EditBus.uno(".uno:InsertFootnote"); onClosePanel() }
+                    ToolBtn("Endnote", "Insert endnote") {
+                        EditBus.uno(".uno:InsertEndnote") }
+                    ToolBtn("Equation", "Insert equation") {
+                        EditBus.uno(".uno:InsertObjectStarMath"); onClosePanel() }
+                }
+            }
+            if (ext == "xlsx") {
+                PanelRow("Validate") {
+                    val sheetName = EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" }
+                    val addr = EditBus.cellAddress.substringAfterLast(".").replace("$","")
+                        .ifEmpty { "A1" }
+                    ToolBtn("Yes/No list", "Data validation list Yes No at cell") {
+                        onPackageOp(PackageOp.DataValidation(sheetName, addr, "list", "Yes,No")) }
+                    ToolBtn("Whole >=0", "Data validation whole number at cell") {
+                        onPackageOp(PackageOp.DataValidation(sheetName, addr, "whole", "0")) }
+                    ToolBtn("Protect", "Protect sheet") {
+                        onPackageOp(PackageOp.SheetProtection(sheetName, true)) }
+                    ToolBtn("Unprotect", "Unprotect sheet") {
+                        onPackageOp(PackageOp.SheetProtection(sheetName, false)) }
+                    ToolBtn("Recalc pivot", "Recalculate selected pivot table") {
+                        EditBus.uno(".uno:RecalcPivotTable") }
+                    ToolBtn("Delete pivot", "Delete selected pivot table") {
+                        confirmDeletePivot = true }
+                }
+            }
+            if (ext == "pptx") {
+                var selectedAnimation by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("fade") }
+                PanelRow("Animate") {
+                    for ((kind, label) in SLIDE_ANIMATIONS) {
+                        ToolBtn(label, "Entrance animation $label", selectedAnimation == kind) {
+                            selectedAnimation = kind
+                            onPackageOp(PackageOp.SlideAnimation(EditBus.partIndex, kind)) }
+                    }
+                }
+                PanelRow("Play") {
+                    ToolBtn("Play animation", "Play selected slide animation") {
+                        onPlayAnimation(selectedAnimation) }
+                }
+            }
             if (ext == "docx") {
                 PanelRow("Style") {
                     for ((label, style) in listOf(
@@ -1216,63 +1330,6 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
             }
-            if (ext == "docx") {
-                PanelRow("Review") {
-                    ToolBtn("Track on", "Turn track changes on") {
-                        onPackageOp(PackageOp.WordReview(true)) }
-                    ToolBtn("Track off", "Turn track changes off") {
-                        onPackageOp(PackageOp.WordReview(false)) }
-                    ToolBtn("Comment", "Insert comment at cursor") {
-                        EditBus.uno(".uno:InsertAnnotation") }
-                    ToolBtn("Accept all", "Accept all tracked changes") {
-                        EditBus.uno(".uno:AcceptAllTrackedChanges") }
-                    ToolBtn("Reject all", "Reject all tracked changes") {
-                        EditBus.uno(".uno:RejectAllTrackedChanges") }
-                    ToolBtn("Accept", "Accept tracked change at cursor") {
-                        EditBus.uno(".uno:AcceptTrackedChange") }
-                    ToolBtn("Reject", "Reject tracked change at cursor") {
-                        EditBus.uno(".uno:RejectTrackedChange") }
-                    ToolBtn("Update TOC", "Update table of contents") {
-                        EditBus.uno(".uno:UpdateAllIndexes") }
-                }
-                PanelRow("Section") {
-                    for (n in 1..3) ToolBtn("$n col", "Section $n columns") {
-                        onPackageOp(PackageOp.WordColumns(n)) }
-                    ToolBtn("Footnote", "Insert footnote") {
-                        EditBus.uno(".uno:InsertFootnote") }
-                    ToolBtn("Endnote", "Insert endnote") {
-                        EditBus.uno(".uno:InsertEndnote") }
-                    ToolBtn("Equation", "Insert equation") {
-                        EditBus.uno(".uno:InsertObjectStarMath") }
-                }
-            }
-            if (ext == "xlsx") {
-                PanelRow("Validate") {
-                    val sheetName = EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" }
-                    val addr = EditBus.cellAddress.substringAfterLast(".").replace("$","")
-                        .ifEmpty { "A1" }
-                    ToolBtn("Yes/No list", "Data validation list Yes No at cell") {
-                        onPackageOp(PackageOp.DataValidation(sheetName, addr, "list", "Yes,No")) }
-                    ToolBtn("Whole >=0", "Data validation whole number at cell") {
-                        onPackageOp(PackageOp.DataValidation(sheetName, addr, "whole", "0")) }
-                    ToolBtn("Protect", "Protect sheet") {
-                        onPackageOp(PackageOp.SheetProtection(sheetName, true)) }
-                    ToolBtn("Unprotect", "Unprotect sheet") {
-                        onPackageOp(PackageOp.SheetProtection(sheetName, false)) }
-                    ToolBtn("Recalc pivot", "Recalculate selected pivot table") {
-                        EditBus.uno(".uno:RecalcPivotTable") }
-                    ToolBtn("Delete pivot", "Delete selected pivot table") {
-                        EditBus.uno(".uno:DeletePivotTable") }
-                }
-            }
-            if (ext == "pptx") {
-                PanelRow("Animate") {
-                    for ((kind, label) in SLIDE_ANIMATIONS) {
-                        ToolBtn(label, "Entrance animation $label") {
-                            onPackageOp(PackageOp.SlideAnimation(EditBus.partIndex, kind)) }
-                    }
-                }
-            }
             PanelRow("Theme") {
                 for ((name, color, rgb) in panelColors) {
                     Swatch("Theme accent $name", color, rgb) {
@@ -1286,6 +1343,20 @@ class OfficeActivity : ComponentActivity() {
             }
         }
 
+        if (confirmDeletePivot) {
+            DialogueWindow("Delete pivot table",
+                "Delete the selected pivot table? Undo may not restore it.",
+                onDismiss = { confirmDeletePivot = false }) {
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { confirmDeletePivot = false }
+                    Spacer(Modifier.width(10.dp))
+                    DialogIconAction(GIcon.Trash, "Delete", tint = T.danger, bold = true) {
+                        confirmDeletePivot = false; EditBus.uno(".uno:DeletePivotTable")
+                    }
+                }
+            }
+        }
         if (findOpen) {
             var findText by remember { mutableStateOf("") }
             var replaceText by remember { mutableStateOf("") }

@@ -295,7 +295,7 @@ fun App(db: Db, viewUri: String?) {
     BackHandler(enabled = screen !is Screen.Tabs) { screen = Screen.Tabs; refresh++ }
     Box(Modifier.fillMaxSize().background(T.bg)) {
         when (val s = screen) {
-            is Screen.Reader -> ReaderScreen(db, s.doc, onBack = { screen = Screen.Tabs; refresh++ })
+            is Screen.Reader -> ReaderScreen(db, s.doc, onBack = { screen = Screen.Tabs; refresh++ }, onEdit = { screen = Screen.Editor(s.doc) })
             is Screen.Editor -> EditorScreen(db, s.doc, onDone = { screen = Screen.Tabs; refresh++ })
             is Screen.Settings -> SettingsScreen(
                 status = status,

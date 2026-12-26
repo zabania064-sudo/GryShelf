@@ -1418,6 +1418,8 @@ private fun OfficePartSurface(
         val loading = if (isContinuous) drawOrder.isEmpty() else rendered == null || rendered!!.part != part
         val tapTracker = remember { TapTracker() }
         var rangeAnchorPoint by remember { mutableStateOf<IntOffset?>(null) }
+        var selectionDrag by remember { mutableStateOf<Pair<Offset, Offset>?>(null) }
+        LaunchedEffect(part, EditBus.editing) { selectionDrag = null }
         // Cell overlay editor pan (v0.9.1): on edit entry, if the cell
         // is off-viewport or under the IME (imePadding already shrinks
         // this Box above the keyboard, so below-viewport = under IME),
@@ -1475,12 +1477,18 @@ private fun OfficePartSurface(
                             if (!change.pressed && change.isConsumed) canceled = true
                             maxDist = maxOf(maxDist, (change.position - down.position).getDistance())
                             if (moveAt == 0L && maxDist > viewConfiguration.touchSlop) moveAt = change.uptimeMillis
+                            if (EditBus.editing && change.pressed &&
+                                moveAt - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis &&
+                                maxDist > viewConfiguration.touchSlop) {
+                                if (selectionDrag == null) EditBus.status = "Selecting... release to finish"
+                                selectionDrag = down.position to change.position
+                            }
                             upPos = change.position; upAt = change.uptimeMillis
                             if (!change.pressed) break
                         }
                         // A canceled gesture or a long hold is not a tap:
                         // neither may select a cell or open cell edit.
-                        if (canceled || multi) return@awaitEachGesture
+                        if (canceled || multi) { selectionDrag = null; return@awaitEachGesture }
                         // Long-press drag = selection handles gesture:
                         // press-hold then drag extends engine selection
                         // from anchor to release point (Word/PPTX/Calc).
@@ -1492,6 +1500,7 @@ private fun OfficePartSurface(
                             val org2 = clampOrigin(viewportState.value.origin, sc2)
                             val a = document.layoutToDoc(clampOrigin(downOrigin, sc2) + (down.position - contentOffset(sc2)) / sc2)
                             val b = document.layoutToDoc(org2 + (upPos - contentOffset(sc2)) / sc2)
+                            selectionDrag = null
                             if (a != null && b != null) {
                                 EditBus.status = "Selection extended. Copy, cut, or format it."
                                 OfficeRenderer.post { document.mouseDrag(a.x, a.y, b.x, b.y) }
@@ -1649,7 +1658,7 @@ private fun OfficePartSurface(
             // Overlays clipped to the content area: a cell scrolled
             // partly under the row/column gutter must not paint its
             // stroke/selection/caret ghost inside the gutter.
-            if (EditBus.editing) {
+            if (EditBus.editing || EditBus.cellRect != null || EditBus.selectionRects.isNotEmpty()) {
                 // Caret (v0.7.3): blue, minimum 2.5px wide in screen pixels.
                 // v0.7.2 drew the white theme accent at docToLayout width
                 // (min 2 layout units) times scale (~0.06 px/unit on a
@@ -1683,9 +1692,37 @@ private fun OfficePartSurface(
                             style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2f))
                     }
                 }
-                EditBus.selectionRects.forEach { overlay(it, CaretBlue.copy(alpha = 0.30f), null) }
+                EditBus.selectionRects.forEach { overlay(it, CaretBlue.copy(alpha = 0.42f), CaretBlue) }
+                // Visible selection handles at the first/last rect so the
+                // selection reads as selected even on pale document text.
+                clipRect(gutter.width.toFloat(), gutter.height.toFloat()) {
+                val selLayouts = EditBus.selectionRects.mapNotNull { document.docToLayout(it) }
+                if (selLayouts.isNotEmpty()) {
+                    val first = selLayouts.first(); val last = selLayouts.last()
+                    val h1 = pinnedTopLeft(first)
+                    val h2 = pinnedTopLeft(last) + Offset(last.width * scale, last.height * scale)
+                    for (h in listOf(h1, h2)) {
+                        drawCircle(Color.White, radius = 7.dp.toPx(), center = h)
+                        drawCircle(CaretBlue, radius = 7.dp.toPx(), center = h,
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx()))
+                        drawCircle(CaretBlue, radius = 3.dp.toPx(), center = h)
+                    }
+                }
+                selectionDrag?.let { (a, b) ->
+                    val tl = Offset(minOf(a.x, b.x), minOf(a.y, b.y))
+                    val sz = Size(kotlin.math.abs(b.x - a.x), kotlin.math.abs(b.y - a.y))
+                    drawRect(CaretBlue.copy(alpha = 0.35f), topLeft = tl, size = sz)
+                    drawRect(CaretBlue, topLeft = tl, size = sz,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx()))
+                    for (h in listOf(a, b)) {
+                        drawCircle(Color.White, radius = 8.dp.toPx(), center = h)
+                        drawCircle(CaretBlue, radius = 8.dp.toPx(), center = h,
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx()))
+                    }
+                }
+                }
                 overlay(EditBus.cellRect, null, CaretBlue)
-                if (caretBlinkOn) {
+                if (EditBus.editing && caretBlinkOn) {
                     val layout = EditBus.cursorRect?.let { document.docToLayout(it) }
                     if (layout != null) {
                         val tl = pinnedTopLeft(layout)
@@ -1915,6 +1952,8 @@ private suspend fun PointerInputScope.detectOfficeNavigation(
         var usedMultipleFingers = false
         var useSlideSwipe = slideAtFit()
         var slideNavigated = false
+        var selectionGesture = false
+        var firstMoveAt = 0L
         var releasedAt: Long
         var lastMove = down.uptimeMillis
         var focus = down.position
@@ -1938,17 +1977,21 @@ private suspend fun PointerInputScope.detectOfficeNavigation(
                     lastMove = change.uptimeMillis
                 }
             }
+            if (firstMoveAt == 0L && totalPan.getDistance() > touchSlop)
+                firstMoveAt = event.changes.first().uptimeMillis
+            if (EditBus.editing && firstMoveAt - down.uptimeMillis >
+                    viewConfiguration.longPressTimeoutMillis) selectionGesture = true
             if (!dragging) {
                 val zoomMotion = abs(1f - totalZoom) * event.calculateCentroidSize(useCurrent = false)
                 dragging = zoomMotion > touchSlop || totalPan.getDistance() > touchSlop
-                if (dragging && !useSlideSwipe) onTransform(focus, totalPan, totalZoom)
-            } else if (!useSlideSwipe && (pan != Offset.Zero || zoom != 1f)) {
+                if (dragging && !useSlideSwipe && !selectionGesture) onTransform(focus, totalPan, totalZoom)
+            } else if (!useSlideSwipe && !selectionGesture && (pan != Offset.Zero || zoom != 1f)) {
                 onTransform(focus, pan, zoom)
             }
             // Slide swipe fires the moment the horizontal threshold is
             // crossed, not only on release: automated/held swipes and
             // consumed up-events previously ate the navigation.
-            if (dragging && useSlideSwipe && !slideNavigated &&
+            if (dragging && useSlideSwipe && !selectionGesture && !slideNavigated &&
                 abs(totalPan.x) >= slideThreshold && abs(totalPan.x) > abs(totalPan.y)) {
                 slideNavigated = true
                 onNavigate(if (totalPan.x < 0) 1 else -1)
@@ -1959,7 +2002,7 @@ private suspend fun PointerInputScope.detectOfficeNavigation(
             releasedAt = event.changes.first().uptimeMillis
         } while (event.changes.any { it.pressed })
 
-        if (dragging) {
+        if (dragging && !selectionGesture) {
             if (useSlideSwipe) {
                 if (!slideNavigated && abs(totalPan.x) >= slideThreshold && abs(totalPan.x) > abs(totalPan.y)) {
                     onNavigate(if (totalPan.x < 0) 1 else -1)

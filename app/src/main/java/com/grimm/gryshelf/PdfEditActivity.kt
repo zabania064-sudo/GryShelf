@@ -24,6 +24,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -933,7 +935,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
 
     BackHandler { if (!saving) { if (dirty || searching) confirmClose = true else onClose() } }
     Box(Modifier.fillMaxSize().background(T.bg)) {
-        Column(Modifier.fillMaxSize().padding(8.dp)) {
+        Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().padding(8.dp)) {
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 IconBtn(GIcon.Back, "Return") { if (dirty || searching) confirmClose = true else onClose() }
                 Column(Modifier.weight(1f)) {
@@ -944,16 +946,37 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
             Hairline()
             // v0.8.2: mode icons pinned row (fits 360dp), page nav pinned right,
             // Undo appears left of nav; nothing essential scrolls off-screen.
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                for ((m, icon) in listOf("Note" to GIcon.Note, "Ink" to GIcon.Ink,
-                        "Highlight" to GIcon.Highlight, "Shape" to GIcon.Square,
-                        "Sign" to GIcon.Sign, "Form" to GIcon.Form,
-                        "Text" to GIcon.Text, "Annots" to GIcon.List,
-                        "Pages" to GIcon.Grid, "Search" to GIcon.Search,
-                        "Redact" to GIcon.Square, "Replace" to GIcon.Text,
-                        "Field" to GIcon.Form)) {
-                    IconAction(icon, m, selected = mode == m, selectable = true) { if (!saving) mode = m }
+            // Two fixed rows, no hidden horizontal scroll: Redact,
+            // Field and Form were last in a 13-icon scroll row and
+            // effectively unreachable on a phone-width screen.
+            for (rowModes in listOf(
+                    listOf("Note" to GIcon.Note, "Ink" to GIcon.Ink,
+                        "Highlight" to GIcon.Highlight, "Text" to GIcon.Text,
+                        "Redact" to GIcon.Square, "Field" to GIcon.Form,
+                        "Form" to GIcon.Form),
+                    listOf("Replace" to GIcon.Text, "Shape" to GIcon.Square,
+                        "Sign" to GIcon.Sign, "Annots" to GIcon.List,
+                        "Pages" to GIcon.Grid, "Search" to GIcon.Search))) {
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    for ((m, icon) in rowModes) {
+                        Box(Modifier.weight(1f), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                            IconAction(icon, m, selected = mode == m, selectable = true, caption = false) {
+                                if (!saving) {
+                                    mode = m
+                                    msg = when (m) {
+                                        "Redact" -> "Drag a box over content to redact. Save removes it."
+                                        "Field" -> "Drag a box to place a form field. Save writes it in."
+                                        "Form" -> "Fill the form fields below."
+                                        "Replace" -> "Drag a box over text to cover and retype it."
+                                        else -> msg
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (rowModes.size < 7) Spacer(Modifier.weight(1f))
                 }
             }
             Row(Modifier.fillMaxWidth(),
@@ -972,7 +995,7 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                 IconAction(GIcon.Chevron, "Next", caption = false, enabled = page + 1 < count && !saving) { if (!saving && page + 1 < count) page++ }
             }
             Hairline()
-            Txt(msg, 12, T.text2)
+            Txt(if (msg.isBlank()) mode else "$mode - $msg", 12, T.text2)
             Spacer(Modifier.height(6.dp))
             if (mode == "Form") {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {

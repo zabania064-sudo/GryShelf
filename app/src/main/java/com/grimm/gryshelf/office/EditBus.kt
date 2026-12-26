@@ -114,6 +114,7 @@ object EditBus {
     // synchronously, in LOK-queue order, before it selects the next cell.
     var cellEditActive by mutableStateOf(false)
     var cellEditTick by mutableIntStateOf(0)
+    fun refocusCellEdit() { if (cellEditActive) cellEditTick++ }
     var cellEditCancelTick by mutableIntStateOf(0)
     var cellEditCommitTick by mutableIntStateOf(0)
     var cellEditEndTick by mutableIntStateOf(0)

@@ -53,7 +53,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 
 @Composable
-fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
+fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit, onEdit: () -> Unit = {}) {
     val ctx = LocalContext.current
     var file by remember { mutableStateOf<File?>(null) }
     var error by remember { mutableStateOf("") }
@@ -84,6 +84,14 @@ fun ReaderScreen(db: Db, doc: Doc, onBack: () -> Unit) {
         }
     }
     Box(Modifier.fillMaxSize().background(T.bg)) {
+      if (doc.type == "PDF") Box(
+          Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 64.dp)
+              .background(T.accent, RoundedCornerShape(999.dp))
+              .clickable { onEdit() }
+              .semantics { role = Role.Button; contentDescription = "Edit PDF, redact and form tools" }
+              .padding(horizontal = 18.dp, vertical = 12.dp)) {
+          Txt("Edit PDF", 15, T.onAccent, bold = true)
+      }
       Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
         if (chromeVisible) Row(verticalAlignment = Alignment.CenterVertically) {
             IconBtn(GIcon.Back, "Back") { onBack() }
