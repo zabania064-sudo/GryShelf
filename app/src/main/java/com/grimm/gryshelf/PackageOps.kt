@@ -73,9 +73,12 @@ private fun readZip(file: File): LinkedHashMap<String, ByteArray> {
             if (e.isDirectory) continue
             check(out.size < 10_000) { "package has too many parts" }
             check(e.name !in out) { "package has duplicate part ${e.name}" }
+            // Check declared size BEFORE allocating: a single huge
+            // entry must not OOM the office process mid-op.
+            check(e.size in 0..256L * 1024 * 1024) { "package part too large" }
+            total += e.size
+            check(total <= 256L * 1024 * 1024) { "package expanded size too large" }
             val bytes = zip.getInputStream(e).use { it.readBytes() }
-            total += bytes.size
-            check(total <= 512L * 1024 * 1024) { "package expanded size too large" }
             out[e.name] = bytes
         }
     }
@@ -484,8 +487,16 @@ private fun applySlideAnimation(parts: MutableMap<String, ByteArray>, op: Packag
         val spid = Regex("""<p:cNvPr\b[^>]*\bid="([0-9]+)"""").findAll(slide)
             .mapNotNull{it.groupValues[1].toIntOrNull()}.filter{it>1}.minOrNull()
             ?: throw IllegalStateException("slide has no shape to animate")
-        val preset = when(op.kind){"fade"->10;"fly"->5;"zoom"->23;else->22}
-        val timing = """<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3" fill="hold"><p:stCondLst><p:cond delay="indefinite" evt="onClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn id="4" presetID="$preset" presetClass="entr" presetSubtype="0" fill="hold" grpId="0" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="5" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="$spid"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:animEffect transition="in" filter="fade"><p:cBhvr><p:cTn id="6" dur="700"/><p:tgtEl><p:spTgt spid="$spid"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond delay="indefinite" evt="onPrevClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond delay="indefinite" evt="onNextClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"""
+        // Correct PowerPoint preset/filter/subtype triples. The old
+        // fly=5 + filter="$filter" mismatch (5 is not Fly In; fly is 2
+        // with a slide filter) produced timing LibreOffice crashed
+        // importing on reload (Sauce 0.10.1 Fly in crash).
+        val (preset, subtype, filter) = when(op.kind){
+            "fade"->Triple(10,0,"fade")
+            "fly"->Triple(2,4,"slide(fromBottom)")
+            "zoom"->Triple(23,0,"image")
+            else->Triple(22,1,"wipe(left)")}
+        val timing = """<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3" fill="hold"><p:stCondLst><p:cond delay="indefinite" evt="onClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn id="4" presetID="$preset" presetClass="entr" presetSubtype="$subtype" dur="700" fill="hold" grpId="0" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="5" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="$spid"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:animEffect transition="in" filter="$filter"><p:cBhvr><p:cTn id="6" dur="700"/><p:tgtEl><p:spTgt spid="$spid"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond delay="indefinite" evt="onPrevClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond delay="indefinite" evt="onNextClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"""
         check(slide.contains("</p:sld>")) { "slide has no closing tag" }
         slide = if (slide.contains("<p:extLst")) slide.replaceFirst("<p:extLst", timing+"<p:extLst")
                 else slide.replaceFirst("</p:sld>", timing+"</p:sld>")
@@ -504,15 +515,65 @@ private fun applyThemeAccent(parts: MutableMap<String, ByteArray>, op: PackageOp
     putText(parts, themePart, theme)
 }
 private fun applyWordReview(parts: MutableMap<String, ByteArray>, op: PackageOp.WordReview) {
-    var settings = parts["word/settings.xml"]?.toString(Charsets.UTF_8)
-        ?: throw IllegalStateException("document has no settings part")
+    // LOK saveAs may omit word/settings.xml entirely; create it with
+    // its content-type override + document relationship instead of
+    // failing (or writing an orphan part the engine then chokes on).
+    if ("word/settings.xml" !in parts) {
+        if (!op.trackChanges) return
+        putText(parts, "word/settings.xml",
+            """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+            """<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">""" +
+            """<w:trackRevisions/></w:settings>""")
+        var ct = partText(parts, "[Content_Types].xml")
+        if (!ct.contains("/word/settings.xml")) {
+            check(ct.contains("</Types>")) { "content types malformed" }
+            ct = ct.replace("</Types>",
+                """<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/></Types>""")
+            putText(parts, "[Content_Types].xml", ct)
+        }
+        val relsName = "word/_rels/document.xml.rels"
+        var rels = parts[relsName]?.toString(Charsets.UTF_8)
+            ?: """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
+               """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"""
+        if (!rels.contains("settings.xml")) {
+            val nextId = (Regex("""\bId="rId([0-9]+)"""").findAll(rels)
+                .mapNotNull { it.groupValues[1].toIntOrNull() }.maxOrNull() ?: 0) + 1
+            check(rels.contains("</Relationships>")) { "document rels malformed" }
+            rels = rels.replace("</Relationships>",
+                """<Relationship Id="rId$nextId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>""")
+            putText(parts, relsName, rels)
+        }
+        return
+    }
+    var settings = partText(parts, "word/settings.xml")
     settings = settings.replace(Regex("""<w:trackRevisions\b[^>]*(/>|>.*?</w:trackRevisions>)""", RegexOption.DOT_MATCHES_ALL), "")
     if (op.trackChanges) {
         if (Regex("""<w:settings\b[^>]*/>""").containsMatchIn(settings))
             settings = settings.replace(Regex("""<w:settings(\b[^>]*)/>""")) { "<w:settings"+it.groupValues[1]+"></w:settings>" }
-        val anchors=listOf("<w:doNotTrackMoves","<w:doNotTrackFormatting","<w:documentProtection","<w:autoFormatOverride","<w:styleLockTheme","<w:styleLockQFSet","<w:defaultTabStop","<w:autoHyphenation","<w:compat","<w:docVars","<w:rsids","<w:mathPr","<w:uiCompat97To2003","<w:attachedSchema","<w:themeFontLang","<w:clrSchemeMapping","<w:doNotIncludeSubdocsInStats","<w:doNotAutoCompressPictures","<w:forceUpgrade","<w:captions","<w:readModeInkLockDown","<w:smartTagType","<w:shapeDefaults","<w:decimalSymbol","<w:listSeparator","</w:settings>")
-        val a=anchors.firstOrNull{settings.contains(it)}?:"</w:settings>"
-        settings = settings.replaceFirst(a, "<w:trackRevisions/>"+a)
+        // CT_Settings is a strict sequence: trackRevisions sits after
+        // revisionView and BEFORE doNotTrackMoves/documentProtection/
+        // defaultTabStop/characterSpacingControl/savePreviewPicture/
+        // compat/rsids/... The old anchor list inserted before compat,
+        // i.e. after defaultTabStop, an invalid order LibreOffice
+        // crashed importing on reload (Sauce 0.10.1 Track on crash).
+        // Insert before the earliest successor present in the document.
+        val successors = listOf("doNotTrackMoves","doNotTrackFormatting",
+            "documentProtection","autoFormatOverride","styleLockTheme",
+            "styleLockQFSet","defaultTabStop","autoHyphenation",
+            "characterSpacingControl","savePreviewPicture","compat",
+            "useFELayout","docVars","rsids","mathPr","uiCompat97To2003",
+            "attachedSchema","themeFontLang","clrSchemeMapping",
+            "doNotIncludeSubdocsInStats","doNotAutoCompressPictures",
+            "forceUpgrade","captions","readModeInkLockDown","smartTagType",
+            "shapeDefaults","decimalSymbol","listSeparator")
+        var insertAt = settings.indexOf("</w:settings>")
+        check(insertAt >= 0) { "settings part malformed" }
+        for (name in successors) {
+            val idx = settings.indexOf("<w:$name")
+            if (idx >= 0 && idx < insertAt) insertAt = idx
+        }
+        settings = settings.substring(0, insertAt) + "<w:trackRevisions/>" +
+            settings.substring(insertAt)
     }
     putText(parts, "word/settings.xml", settings)
 }

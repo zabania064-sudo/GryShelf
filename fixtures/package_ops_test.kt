@@ -103,5 +103,35 @@ fun main(args: Array<String>) {
         "background slide5")
     println("pptx heavy ops ${pptxMs}ms size=${pptx.length()}")
 
+    // v0.10.2 crash regressions: Word Track on + PPTX Fly in
+    val docx = File(outDir, "stress-track.docx")
+    File(stressDir, "stress.docx").copyTo(docx, overwrite = true)
+    applyPackageOp(docx, PackageOp.WordReview(true))
+    validateXml(docx)
+    val settings = partText(docx, "word/settings.xml")
+    check(settings.contains("<w:trackRevisions/>"), "trackRevisions written")
+    val trackIdx = settings.indexOf("<w:trackRevisions")
+    for (succ in listOf("<w:defaultTabStop", "<w:compat", "<w:rsids")) {
+        val idx = settings.indexOf(succ)
+        check(idx < 0 || trackIdx < idx, "trackRevisions before $succ (schema order)")
+    }
+    check(partText(docx, "[Content_Types].xml").contains("/word/settings.xml"),
+        "settings content type present")
+    applyPackageOp(docx, PackageOp.WordReview(false))
+    check(!partText(docx, "word/settings.xml").contains("trackRevisions"),
+        "trackRevisions removed")
+
+    applyPackageOp(pptx, PackageOp.SlideAnimation(0, "fly"))
+    validateXml(pptx)
+    val anim = partText(pptx, "ppt/slides/slide1.xml")
+    check(anim.contains("presetID=\"2\"") && anim.contains("presetSubtype=\"4\""),
+        "fly preset 2 subtype 4")
+    check(anim.contains("filter=\"slide(fromBottom)\""),
+        "fly slide filter, not fade")
+    applyPackageOp(pptx, PackageOp.SlideAnimation(0, "fade"))
+    check(partText(pptx, "ppt/slides/slide1.xml").contains("presetID=\"10\""),
+        "fade preset 10 replaces fly")
+
+
     println("ALL PACKAGE OPS TESTS PASS")
 }

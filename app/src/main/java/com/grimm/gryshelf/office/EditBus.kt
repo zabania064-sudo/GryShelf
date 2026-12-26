@@ -176,6 +176,14 @@ object EditBus {
     internal var layoutToDoc: ((Offset) -> IntOffset?)? = null
     internal var docToLayout: ((IntRect) -> IntRect?)? = null
 
+    // Package-op reload: drop the handle to the document about to be
+    // destroyed BEFORE the preview recomposes, so no queued command,
+    // callback, or save can touch a freed native document.
+    fun detachDocument() {
+        docReady = false; document = null; format = null
+        cellEditActive = false; cellEditPendingSync = false
+        cursorRect = null; cellRect = null; selectionRects = emptyList()
+    }
     fun reset() {
         mainHandler.removeCallbacks(pendingRunnable); pendingReason = null
         pendingSince = 0L
@@ -558,6 +566,7 @@ object EditBus {
         markDirty()
     }
     fun copySelection(onResult: (String) -> Unit) {
+        if (packageBusy || !docReady) { onResult(""); return }
         val doc = document ?: return
         OfficeRenderer.post { val s = doc.selectedText(); android.os.Handler(android.os.Looper.getMainLooper()).post { onResult(s) } }
     }
@@ -565,9 +574,13 @@ object EditBus {
     fun commitCell(text: String) {
         if (packageBusy || !docReady) { status = "Applying change, wait..."; return }
         val doc = document ?: run { status = "Still opening document..."; return }
+        // A draft carrying newline/tab (clipboard paste into draft) can
+        // leave Calc in text-import/in-cell state with no UI to resolve
+        // it; store then faults natively. Single-cell sanitize + cap.
+        val clean = text.replace(Regex("[\r\n\t]+"), " ").take(32767)
         OfficeRenderer.post {
             try {
-                if (!doc.pasteText(text)) for (ch in text.take(4000)) doc.keyChar(ch)
+                if (!doc.pasteText(clean)) for (ch in clean.take(4000)) doc.keyChar(ch)
                 doc.key(KEY_RETURN, 0)
                 refreshCellFormulaFallback(doc)
             } finally {
@@ -600,6 +613,7 @@ object EditBus {
     // caret/selection is cleared by this; the dialog says so honestly.
     // Counts only are logged, never document content.
     fun wordCount(onResult: (String) -> Unit) {
+        if (packageBusy || !docReady) { onResult("Document busy, try again in a moment"); return }
         val doc = document ?: run { onResult("Document not ready"); return }
         OfficeRenderer.post {
             val text = try {
@@ -647,7 +661,12 @@ object EditBus {
             BgLog.log("edit", "saveTo ok=$ok")
             forceInvalidate("save", immediate = true)
             mainHandler.post {
-                saving = false
+                // saving stays TRUE until the caller's onDone finishes
+                // the file replace/write-back/reload. Clearing it here
+                // (old behavior) let a second Save tap or close race
+                // the replace on the same temp file and crash the
+                // editor (Sauce 0.10.1 Excel Save crash). Callers MUST
+                // clear saving in every onDone path.
                 onDone(ok, if (ok) "" else "Save failed in engine" + if (saveErr.isBlank()) "" else " ($saveErr)")
             }
         }

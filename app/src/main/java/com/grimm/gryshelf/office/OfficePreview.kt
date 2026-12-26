@@ -133,6 +133,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
@@ -694,6 +695,7 @@ fun OfficePreview(
     modifier: Modifier = Modifier,
     colors: OfficePreviewColors = OfficePreviewDefaults.colors(),
     bottomBar: (@Composable (OfficePreviewNavigation) -> Unit)? = null,
+    reloadTick: Int = 0,
 ) {
     val format = OfficeFormat.fromFilename(file.name)
     if (format == null) {
@@ -706,9 +708,21 @@ fun OfficePreview(
     val context = LocalContext.current.applicationContext
     var document by remember(file, format) { mutableStateOf<OfficeDocument?>(null) }
     var failed by remember(file, format) { mutableStateOf(false) }
-    LaunchedEffect(file, format) {
+    // Reload barrier (v0.10.2 crash fix): package-op reload used to be
+    // a Compose key flip, racing old-doc destroy() against new-doc
+    // open() on the LOK thread with no ordering. Now the close of the
+    // previous document is a Deferred the next open must await, so
+    // destroy always completes before documentLoad starts.
+    val closeGate = remember(file, format) {
+        object { var pending: kotlinx.coroutines.Deferred<Unit>? = null }
+    }
+    val previewScope = androidx.compose.runtime.rememberCoroutineScope()
+    LaunchedEffect(file, format, reloadTick) {
         var opened: OfficeDocument? = null
         try {
+            closeGate.pending?.await()
+            closeGate.pending = null
+            document = null; failed = false
             withContext(OfficeRenderer.dispatcher) { opened = OfficeRenderer.open(context, file, format) }
             document = opened
             awaitCancellation()
@@ -719,7 +733,13 @@ fun OfficePreview(
         } catch (_: LinkageError) {
             failed = true
         } finally {
-            withContext(NonCancellable + OfficeRenderer.dispatcher) { opened?.close() }
+            val toClose = opened
+            if (toClose != null) {
+                closeGate.pending = previewScope.async(
+                    kotlinx.coroutines.NonCancellable + OfficeRenderer.dispatcher) {
+                    toClose.close()
+                }
+            }
         }
     }
     val loaded = document

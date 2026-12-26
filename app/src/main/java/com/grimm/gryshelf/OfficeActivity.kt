@@ -187,26 +187,27 @@ class OfficeActivity : ComponentActivity() {
                     docInput?.flushComposing("close")
                     // Never close/discard mid write-back: the original
                     // is being truncated+rewritten on a thread.
-                    if (EditBus.saving) { msg = "Saving to original file, wait..."; return }
+                    if (EditBus.saving || EditBus.packageBusy) { msg = "Saving to original file, wait..."; return }
                     if (EditBus.dirty) confirmClose = true else closeOffice()
                 }
                 fun doSave(thenClose: Boolean, packageOp: PackageOp? = null) {
                     docInput?.flushComposing("save")
                     if (EditBus.saving || EditBus.packageBusy) { msg = "Save already in progress..."; return }
                     if (!EditBus.docReady) { msg = "Document still opening..."; return }
+                    // Commit pending cell draft BEFORE setting packageBusy:
+                    // commitCell refuses while busy, so the old order
+                    // silently dropped the draft on every package op.
+                    EditBus.commitCellEdit()
                     if (packageOp != null) {
                         EditBus.packageBusy = true
                         EditBus.saving = true
                         restorePart = EditBus.partIndex
                         msg = "Applying " + packageOp.label + "..."
                     }
-                    // Save must not bypass a pending cell draft: commit it
-                    // first; LOK-queue order puts paste+Enter before saveAs.
-                    EditBus.commitCellEdit()
                     // Capture depth BEFORE saveAs: edits during save
                     // queue after it in LOK order and must stay dirty.
                     val depthAtSave = EditBus.currentDepth()
-                    val temp = File(cacheDir, "edit-save.$ext")
+                    val temp = File(cacheDir, "edit-save-" + System.nanoTime() + ".$ext")
                     EditBus.saveTo(temp, ext) { ok, err ->
                         if (!ok) { EditBus.packageBusy = false; EditBus.saving = false; msg = err; BgLog.log(this@OfficeActivity, "edit", "save failed"); return@saveTo }
                         try {
@@ -237,7 +238,7 @@ class OfficeActivity : ComponentActivity() {
                                             EditBus.markSavedDepth(depthAtSave)
                                             EditBus.saving = false
                                             if (opError == null) {
-                                                EditBus.docReady = false
+                                                EditBus.detachDocument()
                                                 reloadTick++
                                                 msg = packageOp.label + " applied, reloading"
                                             } else {
@@ -248,6 +249,7 @@ class OfficeActivity : ComponentActivity() {
                                         }
                                     }.start()
                                 } else {
+                                EditBus.saving = false
                                 EditBus.markSavedDepth(depthAtSave)
                                 msg = "Saved"
                                 BgLog.log(this@OfficeActivity, "edit", "save ok local")
@@ -297,9 +299,10 @@ class OfficeActivity : ComponentActivity() {
                                                 msg = packageOp.label +
                                                     " applied in GryShelf copy; original is read-only. Save again to retry."
                                             }
-                                            EditBus.docReady = false
+                                            EditBus.detachDocument()
                                             reloadTick++
                                         } else if (ok) {
+                                            EditBus.packageBusy = false
                                             EditBus.markSavedDepth(depthAtSave)
                                             try { File(filesDir, "office-writeback.ok")
                                                 .writeText(docUri + "\n" + file.lastModified() + "\n" + file.length()) }
@@ -315,26 +318,30 @@ class OfficeActivity : ComponentActivity() {
                                             // (VIEW grant without write).
                                             // Keep dirty so close prompts;
                                             // never claim the original saved.
+                                            EditBus.packageBusy = false
                                             msg = "Saved in GryShelf copy only. Original file is read-only or unavailable."
                                         }
                                     }
                                 }.start()
                             }
                         } catch (t: Throwable) {
+                            EditBus.saving = false; EditBus.packageBusy = false
+                            ErrLog.add("office-save", t)
                             msg = "Save failed: ${t.message}"
                             BgLog.log(this@OfficeActivity, "edit", "save replace failed")
                         }
                     }
                 }
                 fun doExport(formatExt: String) {
-                    if (EditBus.saving) { msg = "Save in progress, wait..."; return }
+                    if (EditBus.saving || EditBus.packageBusy) { msg = "Save in progress, wait..."; return }
                     // Export a copy; the working document and its dirty
                     // state are untouched. Destination: beside a real
                     // file, or a SAF picker for content:// originals
                     // (cache copies are invisible to the user).
                     EditBus.commitCellEdit()
-                    val temp = File(cacheDir, "export.$formatExt")
+                    val temp = File(cacheDir, "export-" + System.nanoTime() + ".$formatExt")
                     EditBus.saveTo(temp, formatExt) { ok, err ->
+                        EditBus.saving = false
                         if (!ok) { msg = err.ifBlank { "Export failed" }; return@saveTo }
                         val base = file.nameWithoutExtension
                         val srcUri = docUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
@@ -549,13 +556,13 @@ class OfficeActivity : ComponentActivity() {
                     if (EditBus.composingText.isNotBlank()) Box(Modifier.align(androidx.compose.ui.Alignment.TopStart).zIndex(2f).padding(8.dp).background(T.s1).padding(horizontal = 8.dp, vertical = 4.dp)) {
                         Txt(EditBus.composingText + "▏", 16, Paper, bold = true)
                     }
-                    androidx.compose.runtime.key(reloadTick) {
                     OfficePreview(
                         file = file,
                         modifier = Modifier.fillMaxSize(),
                         colors = OfficePreviewColors(
                             canvas = T.bg, surface = T.s1, content = T.text,
                             secondaryContent = T.text2, accent = T.accent, divider = T.s2),
+                        reloadTick = reloadTick,
                         bottomBar = { nav ->
                             var restored by remember { mutableStateOf(false) }
                             LaunchedEffect(nav.count) {
@@ -616,7 +623,6 @@ class OfficeActivity : ComponentActivity() {
                             onRelease = { view -> if (docInput === view) docInput = null },
                             modifier = Modifier.size(48.dp, 1.dp),
                         )
-                    }
                     }
                     }
                 }
