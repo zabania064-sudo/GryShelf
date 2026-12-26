@@ -1455,6 +1455,8 @@ private fun OfficePartSurface(
                     // left to the navigation gesture below.
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        val downOrigin = viewportState.value.origin
+                        var moveAt = 0L
                         var maxDist = 0f
                         var multi = false
                         var canceled = false
@@ -1472,12 +1474,32 @@ private fun OfficePartSurface(
                             // awaitPointerEvent, so tap code never runs.
                             if (!change.pressed && change.isConsumed) canceled = true
                             maxDist = maxOf(maxDist, (change.position - down.position).getDistance())
+                            if (moveAt == 0L && maxDist > viewConfiguration.touchSlop) moveAt = change.uptimeMillis
                             upPos = change.position; upAt = change.uptimeMillis
                             if (!change.pressed) break
                         }
                         // A canceled gesture or a long hold is not a tap:
                         // neither may select a cell or open cell edit.
-                        if (canceled || multi || maxDist > viewConfiguration.touchSlop ||
+                        if (canceled || multi) return@awaitEachGesture
+                        // Long-press drag = selection handles gesture:
+                        // press-hold then drag extends engine selection
+                        // from anchor to release point (Word/PPTX/Calc).
+                        if (EditBus.editing &&
+                            moveAt - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis &&
+                            maxDist > viewConfiguration.touchSlop) {
+                            EditBus.commitCellEdit()
+                            val sc2 = baseScale * viewportState.value.zoom
+                            val org2 = clampOrigin(viewportState.value.origin, sc2)
+                            val a = document.layoutToDoc(clampOrigin(downOrigin, sc2) + (down.position - contentOffset(sc2)) / sc2)
+                            val b = document.layoutToDoc(org2 + (upPos - contentOffset(sc2)) / sc2)
+                            if (a != null && b != null) {
+                                EditBus.status = "Selection extended. Copy, cut, or format it."
+                                OfficeRenderer.post { document.mouseDrag(a.x, a.y, b.x, b.y) }
+                                EditBus.tapTick++
+                            }
+                            return@awaitEachGesture
+                        }
+                        if (maxDist > viewConfiguration.touchSlop ||
                             upAt - down.uptimeMillis > viewConfiguration.longPressTimeoutMillis)
                             return@awaitEachGesture
                         val isDouble = upAt - tapTracker.at in 1..350 &&

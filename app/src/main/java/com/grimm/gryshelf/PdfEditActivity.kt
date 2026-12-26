@@ -65,6 +65,10 @@ import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationMarkup
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationTextMarkup
 import com.tom_roush.pdfbox.pdmodel.interactive.form.PDCheckBox
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDAcroForm
+import com.tom_roush.pdfbox.pdmodel.interactive.form.PDTextField
+import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationWidget
+import com.tom_roush.pdfbox.rendering.PDFRenderer
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationLine
 import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationSquareCircle
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
@@ -91,6 +95,14 @@ private sealed class Pending {
     // Text-snapped highlight: one quad rect per matched line segment.
     data class SnappedHighlight(override val page: Int,
                                 val quads: List<PDRectangle>) : Pending()
+    // True redaction: page is rasterized with black box and replaced,
+    // so underlying text/images on that page are removed, not covered.
+    data class Redact(override val page: Int, val rect: PDRectangle) : Pending()
+    // Cover-and-retype text replacement (honest edit-existing-text).
+    data class ReplaceText(override val page: Int, val rect: PDRectangle,
+                           val text: String) : Pending()
+    data class NewField(override val page: Int, val rect: PDRectangle,
+                        val name: String) : Pending()
 }
 
 // Existing annotation identity for edit/delete: index alone is not
@@ -204,6 +216,8 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
     var searchResults by remember { mutableStateOf<List<Int>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var shapeKind by remember { mutableStateOf("rect") }
+    var replaceRect by remember { mutableStateOf<PDRectangle?>(null) }
+    var replaceText by remember { mutableStateOf("") }
     var shapeDraft by remember { mutableStateOf<Pair<Offset, Offset>?>(null) }
     var zoom by remember { mutableStateOf(1f) }
     var outline by remember { mutableStateOf<List<Pair<String, Int>>>(emptyList()) }
@@ -468,6 +482,73 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                                         a.constructAppearances(doc)
                                         pg.annotations = pg.annotations + a
                                     }
+                                }
+                                is Pending.Redact -> {
+                                    val renderer = PDFRenderer(doc)
+                                    if (pg.rotation != 0 || pg.cropBox.lowerLeftX != pg.mediaBox.lowerLeftX ||
+                                        pg.cropBox.lowerLeftY != pg.mediaBox.lowerLeftY ||
+                                        pg.cropBox.width != pg.mediaBox.width ||
+                                        pg.cropBox.height != pg.mediaBox.height)
+                                        error("Redact refuses rotated/cropped pages in this build")
+                                    val dpi = minOf(200f, 3000f * 72f / maxOf(pg.mediaBox.width, pg.mediaBox.height))
+                                    val bmp = renderer.renderImageWithDPI(item.page, dpi)
+                                    val scaleX = bmp.width / pg.mediaBox.width
+                                    val scaleY = bmp.height / pg.mediaBox.height
+                                    val canvas = android.graphics.Canvas(bmp)
+                                    val paint = android.graphics.Paint().apply {
+                                        color = android.graphics.Color.BLACK }
+                                    canvas.drawRect(
+                                        item.rect.lowerLeftX * scaleX,
+                                        bmp.height - item.rect.upperRightY * scaleY,
+                                        item.rect.upperRightX * scaleX,
+                                        bmp.height - item.rect.lowerLeftY * scaleY, paint)
+                                    val img = JPEGFactory.createFromImage(doc, bmp, 0.9f)
+                                    val newPage = PDPage(pg.mediaBox)
+                                    PDPageContentStream(doc, newPage).use { cs ->
+                                        cs.drawImage(img, 0f, 0f,
+                                            pg.mediaBox.width, pg.mediaBox.height) }
+                                    val pages = doc.pages
+                                    pages.insertAfter(newPage, pg)
+                                    pages.remove(pg)
+                                }
+                                is Pending.ReplaceText -> {
+                                    PDPageContentStream(doc, pg,
+                                        PDPageContentStream.AppendMode.APPEND, true).use { cs ->
+                                        cs.setNonStrokingColor(1f, 1f, 1f)
+                                        cs.addRect(item.rect.lowerLeftX, item.rect.lowerLeftY,
+                                            item.rect.width, item.rect.height)
+                                        cs.fill()
+                                        cs.beginText()
+                                        cs.setFont(PDType1Font.HELVETICA,
+                                            (item.rect.height * 0.8f).coerceIn(8f, 24f))
+                                        cs.setNonStrokingColor(0f, 0f, 0f)
+                                        cs.newLineAtOffset(item.rect.lowerLeftX + 2f,
+                                            item.rect.lowerLeftY + item.rect.height * 0.25f)
+                                        cs.showText(winAnsiStampText(item.text).replace("\n"," ").take(200))
+                                        cs.endText()
+                                    }
+                                }
+                                is Pending.NewField -> {
+                                    val catalog = doc.documentCatalog
+                                    val form = catalog.acroForm ?: PDAcroForm(doc).also {
+                                        catalog.acroForm = it }
+                                    if (form.defaultResources == null) {
+                                        val dr = com.tom_roush.pdfbox.pdmodel.PDResources()
+                                        dr.put(com.tom_roush.pdfbox.cos.COSName.getPDFName("Helv"), PDType1Font.HELVETICA)
+                                        form.defaultResources = dr
+                                    }
+                                    if (form.defaultAppearance.isNullOrBlank())
+                                        form.defaultAppearance = "/Helv 12 Tf 0 g"
+                                    form.needAppearances = true
+                                    val field = PDTextField(form)
+                                    field.partialName = item.name
+                                    field.defaultAppearance = "/Helv 12 Tf 0 g"
+                                    val widget = field.widgets.firstOrNull()
+                                        ?: PDAnnotationWidget().also { field.widgets = listOf(it) }
+                                    widget.rectangle = item.rect
+                                    widget.page = pg
+                                    pg.annotations = pg.annotations + widget
+                                    form.fields = form.fields + field
                                 }
                                 is Pending.Text -> {
                                     val clean = winAnsiStampText(item.text)
@@ -869,7 +950,9 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                         "Highlight" to GIcon.Highlight, "Shape" to GIcon.Square,
                         "Sign" to GIcon.Sign, "Form" to GIcon.Form,
                         "Text" to GIcon.Text, "Annots" to GIcon.List,
-                        "Pages" to GIcon.Grid, "Search" to GIcon.Search)) {
+                        "Pages" to GIcon.Grid, "Search" to GIcon.Search,
+                        "Redact" to GIcon.Square, "Replace" to GIcon.Text,
+                        "Field" to GIcon.Form)) {
                     IconAction(icon, m, selected = mode == m, selectable = true) { if (!saving) mode = m }
                 }
             }
@@ -1108,12 +1191,12 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                                         if (saving) return@detectDragGestures
                                         if (mode == "Ink") inkDraft = listOf(toPdf(o))
                                         if (mode == "Highlight") hlDraft = toPdf(o) to toPdf(o)
-                                        if (mode == "Shape") shapeDraft = toPdf(o) to toPdf(o)
+                                        if (mode in listOf("Shape","Redact","Replace","Field")) shapeDraft = toPdf(o) to toPdf(o)
                                     },
                                     onDrag = { change, _ ->
                                         if (mode == "Ink") inkDraft = inkDraft + toPdf(change.position)
                                         if (mode == "Highlight") hlDraft = hlDraft?.copy(second = toPdf(change.position))
-                                        if (mode == "Shape") shapeDraft = shapeDraft?.copy(second = toPdf(change.position))
+                                        if (mode in listOf("Shape","Redact","Replace","Field")) shapeDraft = shapeDraft?.copy(second = toPdf(change.position))
                                     },
                                     onDragEnd = {
                                         if (mode == "Ink" && inkDraft.size > 1) {
@@ -1126,6 +1209,24 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                                             // Snap to covered words; falls
                                             // back to plain rect if no text.
                                             snapHighlight(page, r)
+                                        }
+                                        if (mode in listOf("Redact","Replace","Field")) shapeDraft?.let { (a, b) ->
+                                            if (kotlin.math.abs(b.x - a.x) < 12f ||
+                                                kotlin.math.abs(b.y - a.y) < 12f) {
+                                                msg = "Drag a bigger box"
+                                                return@let
+                                            }
+                                            val r = PDRectangle(minOf(a.x, b.x), minOf(a.y, b.y),
+                                                kotlin.math.abs(b.x - a.x),
+                                                kotlin.math.abs(b.y - a.y))
+                                            when (mode) {
+                                                "Redact" -> { pending = pending + Pending.Redact(page, r)
+                                                    msg = "Redaction marked. Save rasterizes this page, drops its annotations/links, removes underlying content. Original .bak remains beside file." }
+                                                "Field" -> { pending = pending + Pending.NewField(page, r,
+                                                    "Field" + System.currentTimeMillis())
+                                                    msg = "Form field placed. Save to write it in." }
+                                                else -> { replaceRect = r; replaceText = "" }
+                                            }
                                         }
                                         if (mode == "Shape") shapeDraft?.let { (a, b) ->
                                             if (kotlin.math.abs(b.x - a.x) > 2f ||
@@ -1173,6 +1274,22 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                                         drawRect(Color(0x66FFD84D), tl,
                                             Size(br.x - tl.x, br.y - tl.y))
                                     }
+                                }
+                                is Pending.Redact -> {
+                                    val tl = toScreen(Offset(item.rect.lowerLeftX, item.rect.upperRightY))
+                                    val br = toScreen(Offset(item.rect.upperRightX, item.rect.lowerLeftY))
+                                    drawRect(Color.Black, tl, Size(br.x - tl.x, br.y - tl.y))
+                                }
+                                is Pending.ReplaceText -> {
+                                    val tl = toScreen(Offset(item.rect.lowerLeftX, item.rect.upperRightY))
+                                    val br = toScreen(Offset(item.rect.upperRightX, item.rect.lowerLeftY))
+                                    drawRect(Color.White, tl, Size(br.x - tl.x, br.y - tl.y))
+                                    drawRect(T.accent, tl, Size(br.x - tl.x, br.y - tl.y), style = Stroke(2f))
+                                }
+                                is Pending.NewField -> {
+                                    val tl = toScreen(Offset(item.rect.lowerLeftX, item.rect.upperRightY))
+                                    val br = toScreen(Offset(item.rect.upperRightX, item.rect.lowerLeftY))
+                                    drawRect(T.accent, tl, Size(br.x - tl.x, br.y - tl.y), style = Stroke(2f))
                                 }
                                 is Pending.Text -> {
                                     val at = toScreen(Offset(item.x, item.y))
@@ -1290,6 +1407,31 @@ private fun PdfEditScreen(file: File, title: String, docUri: String, onClose: ()
                             else "Text placed. Save to write it in."
                         }
                         textAt = null
+                    }
+                }
+            }
+        }
+        replaceRect?.let { rect ->
+            DialogueWindow("Replace text", onDismiss = { replaceRect = null }) {
+                Spacer(Modifier.height(10.dp))
+                Txt("Cover-and-retype: old text is covered, new text stamped. Use Redact to remove content.", 12, T.text2)
+                Column {
+                    BasicTextField(replaceText, { if (!saving) replaceText = it },
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 10.dp)
+                            .semantics { contentDescription = "Replacement text" },
+                        textStyle = TextStyle(color = T.text, fontSize = 14.sp),
+                        cursorBrush = SolidColor(T.text))
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(T.outlineStrong))
+                }
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    DialogIconAction(GIcon.Close, "Cancel") { replaceRect = null }
+                    DialogIconAction(GIcon.Check, "Replace", tint = T.accent, bold = true) {
+                        if (replaceText.isNotBlank() && !saving) {
+                            pending = pending + Pending.ReplaceText(page, rect, replaceText)
+                            msg = "Replacement placed. Save to write it in."
+                        }
+                        replaceRect = null
                     }
                 }
             }

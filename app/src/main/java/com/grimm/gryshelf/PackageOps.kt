@@ -35,6 +35,25 @@ sealed class PackageOp {
     data class SlideBackground(val slideIndex: Int, val fillRgb: String) : PackageOp() {
         override val label get() = "Slide background"
     }
+    data class DataValidation(val sheetName: String, val range: String,
+        val kind: String, val formula: String) : PackageOp() {
+        override val label get() = "Data validation on $range"
+    }
+    data class SheetProtection(val sheetName: String, val protect: Boolean) : PackageOp() {
+        override val label get() = if (protect) "Protect sheet" else "Unprotect sheet"
+    }
+    data class SlideAnimation(val slideIndex: Int, val kind: String) : PackageOp() {
+        override val label get() = "Slide animation: $kind"
+    }
+    data class ThemeAccent(val fillRgb: String) : PackageOp() {
+        override val label get() = "Theme accent color"
+    }
+    data class WordReview(val trackChanges: Boolean) : PackageOp() {
+        override val label get() = if (trackChanges) "Track changes on" else "Track changes off"
+    }
+    data class WordColumns(val columns: Int) : PackageOp() {
+        override val label get() = "Section columns: $columns"
+    }
 }
 
 private fun xmlEscape(s: String): String = s
@@ -411,6 +430,108 @@ private fun applySlideBackground(parts: MutableMap<String, ByteArray>,
     putText(parts, slidePart, slide)
 }
 
+
+// ---- All-out pack (v0.10.0) ----
+private fun applyDataValidation(parts: MutableMap<String, ByteArray>, op: PackageOp.DataValidation) {
+    require(op.kind in listOf("list","decimal","whole","date","textLength")) { "unknown validation ${op.kind}" }
+    val range = normalizeRange(op.range)?.replace("$","") ?: throw IllegalArgumentException("invalid range: ${op.range}")
+    val formula = op.formula.trim().take(255)
+    require(formula.isNotEmpty()) { "validation rule is empty" }
+    if (op.kind != "list") require(formula.toDoubleOrNull()?.isFinite() == true || op.kind=="date") { "rule must be a number" }
+    val sheetPart = sheetPartByName(parts, op.sheetName)
+    var sheet = partText(parts, sheetPart)
+    val f = if (op.kind=="list") "\""+xmlEscape(formula)+"\"" else xmlEscape(formula)
+    val oper = if (op.kind=="list") "" else " operator=\"greaterThanOrEqual\""
+    val dv = """<dataValidation type="${op.kind}"$oper allowBlank="1" showDropDown="0" showErrorMessage="1" sqref="$range"><formula1>$f</formula1></dataValidation>"""
+    sheet = sheet.replace(Regex("""<dataValidation\b[^>]*\bsqref="${Regex.escape(range)}"[^>]*(/>|>.*?</dataValidation>)""", RegexOption.DOT_MATCHES_ALL), "")
+    val open = Regex("""<dataValidations\b[^>]*>""").find(sheet)
+    val self = Regex("""<dataValidations\b[^>]*/>""").find(sheet)
+    sheet = when {
+        open != null && !open.value.endsWith("/>") -> {
+            val count = Regex("<dataValidation[\\s>]").findAll(sheet).count()
+            sheet.replace(open.value, "<dataValidations count=\""+(count+1)+"\">")
+                 .replace("</dataValidations>", "$dv</dataValidations>")
+        }
+        self != null -> sheet.replace(self.value, "<dataValidations count=\"1\">$dv</dataValidations>")
+        else -> {
+            val anchors=listOf("<hyperlinks","<printOptions","<pageMargins","<pageSetup","<headerFooter","<rowBreaks","<colBreaks","<customSheetProperties","<cellWatches","<ignoredErrors","<smartTags","<drawing","<legacyDrawing","<legacyDrawingHF","<picture","<oleObjects","<controls","<webPublishItems","<tableParts","<extLst","</worksheet>")
+            val a=anchors.firstOrNull{sheet.contains(it)}?:"</worksheet>"
+            sheet.replaceFirst(a, "<dataValidations count=\"1\">$dv</dataValidations>"+a)
+        }
+    }
+    putText(parts, sheetPart, sheet)
+}
+private fun applySheetProtection(parts: MutableMap<String, ByteArray>, op: PackageOp.SheetProtection) {
+    val sheetPart = sheetPartByName(parts, op.sheetName)
+    var sheet = partText(parts, sheetPart)
+    sheet = sheet.replace(Regex("""<sheetProtection\b[^>]*/>"""), "")
+    if (op.protect) {
+        val tag = """<sheetProtection sheet="1" objects="1" scenarios="1"/>"""
+        // CT_Worksheet order: sheetData, sheetCalcPr, sheetProtection.
+        val anchors=listOf("<protectedRanges","<scenarios","<autoFilter","<sortState","<dataConsolidate","<customSheetViews","<mergeCells","<phoneticPr","<conditionalFormatting","<dataValidations","<hyperlinks","<printOptions","<pageMargins","<drawing","<tableParts","<extLst","</worksheet>")
+        val a=anchors.firstOrNull{sheet.contains(it)}?:"</worksheet>"
+        sheet = sheet.replaceFirst(a, tag+a)
+    }
+    putText(parts, sheetPart, sheet)
+}
+val SLIDE_ANIMATIONS = listOf("none" to "None","fade" to "Fade in","fly" to "Fly in","zoom" to "Zoom","wipe" to "Wipe")
+private fun applySlideAnimation(parts: MutableMap<String, ByteArray>, op: PackageOp.SlideAnimation) {
+    require(op.kind in SLIDE_ANIMATIONS.map{it.first}) { "unknown animation ${op.kind}" }
+    val slidePart = slidePartByIndex(parts, op.slideIndex)
+    var slide = partText(parts, slidePart)
+    slide = slide.replace(Regex("""<p:timing\b[^>]*(/>|>.*?</p:timing>)""", RegexOption.DOT_MATCHES_ALL), "")
+    if (op.kind != "none") {
+        val spid = Regex("""<p:cNvPr\b[^>]*\bid="([0-9]+)"""").findAll(slide)
+            .mapNotNull{it.groupValues[1].toIntOrNull()}.filter{it>1}.minOrNull()
+            ?: throw IllegalStateException("slide has no shape to animate")
+        val preset = when(op.kind){"fade"->10;"fly"->5;"zoom"->23;else->22}
+        val timing = """<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst><p:par><p:cTn id="3" fill="hold"><p:stCondLst><p:cond delay="indefinite" evt="onClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:stCondLst><p:childTnLst><p:par><p:cTn id="4" presetID="$preset" presetClass="entr" presetSubtype="0" fill="hold" grpId="0" nodeType="clickEffect"><p:stCondLst><p:cond delay="0"/></p:stCondLst><p:childTnLst><p:set><p:cBhvr><p:cTn id="5" dur="1" fill="hold"><p:stCondLst><p:cond delay="0"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid="$spid"/></p:tgtEl><p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val="visible"/></p:to></p:set><p:animEffect transition="in" filter="fade"><p:cBhvr><p:cTn id="6" dur="700"/><p:tgtEl><p:spTgt spid="$spid"/></p:tgtEl></p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn></p:par></p:childTnLst></p:cTn><p:prevCondLst><p:cond delay="indefinite" evt="onPrevClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:prevCondLst><p:nextCondLst><p:cond delay="indefinite" evt="onNextClick"><p:tgtEl><p:sldTgt/></p:tgtEl></p:cond></p:nextCondLst></p:seq></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing>"""
+        check(slide.contains("</p:sld>")) { "slide has no closing tag" }
+        slide = if (slide.contains("<p:extLst")) slide.replaceFirst("<p:extLst", timing+"<p:extLst")
+                else slide.replaceFirst("</p:sld>", timing+"</p:sld>")
+    }
+    putText(parts, slidePart, slide)
+}
+private fun applyThemeAccent(parts: MutableMap<String, ByteArray>, op: PackageOp.ThemeAccent) {
+    val fill = op.fillRgb.trim().uppercase().removePrefix("#")
+    require(Regex("""^[0-9A-F]{6}$""").matches(fill)) { "fill must be RRGGBB" }
+    val themePart = parts.keys.firstOrNull{ it.endsWith("theme/theme1.xml") }
+        ?: throw IllegalStateException("no theme part in this file")
+    var theme = partText(parts, themePart)
+    val re = Regex("""(<a:accent1>\s*<a:srgbClr val=")[0-9A-Fa-f]{6}(")""")
+    check(re.containsMatchIn(theme)) { "theme has no editable accent1" }
+    theme = re.replace(theme) { it.groupValues[1]+fill+it.groupValues[2] }
+    putText(parts, themePart, theme)
+}
+private fun applyWordReview(parts: MutableMap<String, ByteArray>, op: PackageOp.WordReview) {
+    var settings = parts["word/settings.xml"]?.toString(Charsets.UTF_8)
+        ?: throw IllegalStateException("document has no settings part")
+    settings = settings.replace(Regex("""<w:trackRevisions\b[^>]*(/>|>.*?</w:trackRevisions>)""", RegexOption.DOT_MATCHES_ALL), "")
+    if (op.trackChanges) {
+        if (Regex("""<w:settings\b[^>]*/>""").containsMatchIn(settings))
+            settings = settings.replace(Regex("""<w:settings(\b[^>]*)/>""")) { "<w:settings"+it.groupValues[1]+"></w:settings>" }
+        val anchors=listOf("<w:doNotTrackMoves","<w:doNotTrackFormatting","<w:documentProtection","<w:autoFormatOverride","<w:styleLockTheme","<w:styleLockQFSet","<w:defaultTabStop","<w:autoHyphenation","<w:compat","<w:docVars","<w:rsids","<w:mathPr","<w:uiCompat97To2003","<w:attachedSchema","<w:themeFontLang","<w:clrSchemeMapping","<w:doNotIncludeSubdocsInStats","<w:doNotAutoCompressPictures","<w:forceUpgrade","<w:captions","<w:readModeInkLockDown","<w:smartTagType","<w:shapeDefaults","<w:decimalSymbol","<w:listSeparator","</w:settings>")
+        val a=anchors.firstOrNull{settings.contains(it)}?:"</w:settings>"
+        settings = settings.replaceFirst(a, "<w:trackRevisions/>"+a)
+    }
+    putText(parts, "word/settings.xml", settings)
+}
+private fun applyWordColumns(parts: MutableMap<String, ByteArray>, op: PackageOp.WordColumns) {
+    require(op.columns in 1..4) { "columns must be 1 to 4" }
+    var doc = partText(parts, "word/document.xml")
+    val cols = """<w:cols w:space="708" w:num="${op.columns}"/>"""
+    val sectMatches = Regex("""<w:sectPr\b[^>]*(/>|>.*?</w:sectPr>)""", RegexOption.DOT_MATCHES_ALL).findAll(doc).toList()
+    val sect = sectMatches.lastOrNull() ?: throw IllegalStateException("document has no section properties")
+    var sectXml = sect.value
+    if (sectXml.endsWith("/>")) sectXml = sectXml.dropLast(2)+"></w:sectPr>"
+    sectXml = sectXml.replace(Regex("""<w:cols\b[^>]*(/>|>.*?</w:cols>)""", RegexOption.DOT_MATCHES_ALL), "")
+    val anchors=listOf("<w:formProt","<w:vAlign","<w:noEndnote","<w:titlePg","<w:textDirection","<w:bidi","<w:rtlGutter","<w:docGrid","<w:printerSettings","<w:sectPrChange","</w:sectPr>")
+    val a=anchors.firstOrNull{sectXml.contains(it)}?:"</w:sectPr>"
+    sectXml = sectXml.replaceFirst(a, cols+a)
+    doc = doc.replaceRange(sect.range.first, sect.range.last+1, sectXml)
+    putText(parts, "word/document.xml", doc)
+}
+
 /**
  * Apply [op] to the saved package at [file] in place, atomically.
  * Throws with a user-readable message on invalid input; the file is
@@ -424,6 +545,12 @@ fun applyPackageOp(file: File, op: PackageOp) {
         is PackageOp.SlideTransition -> applySlideTransition(parts, op)
         is PackageOp.SlideShape -> applySlideShape(parts, op)
         is PackageOp.SlideBackground -> applySlideBackground(parts, op)
+        is PackageOp.DataValidation -> applyDataValidation(parts, op)
+        is PackageOp.SheetProtection -> applySheetProtection(parts, op)
+        is PackageOp.SlideAnimation -> applySlideAnimation(parts, op)
+        is PackageOp.ThemeAccent -> applyThemeAccent(parts, op)
+        is PackageOp.WordReview -> applyWordReview(parts, op)
+        is PackageOp.WordColumns -> applyWordColumns(parts, op)
     }
     writeZipAtomic(file, parts)
 }

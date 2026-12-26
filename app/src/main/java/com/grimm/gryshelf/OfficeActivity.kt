@@ -1216,6 +1216,70 @@ class OfficeActivity : ComponentActivity() {
                     }
                 }
             }
+            if (ext == "docx") {
+                PanelRow("Review") {
+                    ToolBtn("Track on", "Turn track changes on") {
+                        onPackageOp(PackageOp.WordReview(true)) }
+                    ToolBtn("Track off", "Turn track changes off") {
+                        onPackageOp(PackageOp.WordReview(false)) }
+                    ToolBtn("Comment", "Insert comment at cursor") {
+                        EditBus.uno(".uno:InsertAnnotation") }
+                    ToolBtn("Accept all", "Accept all tracked changes") {
+                        EditBus.uno(".uno:AcceptAllTrackedChanges") }
+                    ToolBtn("Reject all", "Reject all tracked changes") {
+                        EditBus.uno(".uno:RejectAllTrackedChanges") }
+                    ToolBtn("Accept", "Accept tracked change at cursor") {
+                        EditBus.uno(".uno:AcceptTrackedChange") }
+                    ToolBtn("Reject", "Reject tracked change at cursor") {
+                        EditBus.uno(".uno:RejectTrackedChange") }
+                    ToolBtn("Update TOC", "Update table of contents") {
+                        EditBus.uno(".uno:UpdateAllIndexes") }
+                }
+                PanelRow("Section") {
+                    for (n in 1..3) ToolBtn("$n col", "Section $n columns") {
+                        onPackageOp(PackageOp.WordColumns(n)) }
+                    ToolBtn("Footnote", "Insert footnote") {
+                        EditBus.uno(".uno:InsertFootnote") }
+                    ToolBtn("Endnote", "Insert endnote") {
+                        EditBus.uno(".uno:InsertEndnote") }
+                    ToolBtn("Equation", "Insert equation") {
+                        EditBus.uno(".uno:InsertObjectStarMath") }
+                }
+            }
+            if (ext == "xlsx") {
+                PanelRow("Validate") {
+                    val sheetName = EditBus.partNames.getOrElse(EditBus.partIndex) { "Sheet1" }
+                    val addr = EditBus.cellAddress.substringAfterLast(".").replace("$","")
+                        .ifEmpty { "A1" }
+                    ToolBtn("Yes/No list", "Data validation list Yes No at cell") {
+                        onPackageOp(PackageOp.DataValidation(sheetName, addr, "list", "Yes,No")) }
+                    ToolBtn("Whole >=0", "Data validation whole number at cell") {
+                        onPackageOp(PackageOp.DataValidation(sheetName, addr, "whole", "0")) }
+                    ToolBtn("Protect", "Protect sheet") {
+                        onPackageOp(PackageOp.SheetProtection(sheetName, true)) }
+                    ToolBtn("Unprotect", "Unprotect sheet") {
+                        onPackageOp(PackageOp.SheetProtection(sheetName, false)) }
+                    ToolBtn("Recalc pivot", "Recalculate selected pivot table") {
+                        EditBus.uno(".uno:RecalcPivotTable") }
+                    ToolBtn("Delete pivot", "Delete selected pivot table") {
+                        EditBus.uno(".uno:DeletePivotTable") }
+                }
+            }
+            if (ext == "pptx") {
+                PanelRow("Animate") {
+                    for ((kind, label) in SLIDE_ANIMATIONS) {
+                        ToolBtn(label, "Entrance animation $label") {
+                            onPackageOp(PackageOp.SlideAnimation(EditBus.partIndex, kind)) }
+                    }
+                }
+            }
+            PanelRow("Theme") {
+                for ((name, color, rgb) in panelColors) {
+                    Swatch("Theme accent $name", color, rgb) {
+                        onPackageOp(PackageOp.ThemeAccent(
+                            String.format("%06X", it))) }
+                }
+            }
             PanelRow("File") {
                 ToolBtn("Export PDF", "Export as PDF") { onExportPdf() }
                 ToolBtn("Export PNG", "Export as PNG image") { onExportPng() }
